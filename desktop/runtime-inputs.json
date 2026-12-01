@@ -1,0 +1,13 @@
+{
+  "nodeVersion": "24.22.1",
+  "nodeExeSha256": "D702DAA815EABBFF763C7D3808E235CF031CF2CA70211B56847BC72F51E240E5",
+  "nodeLicenseSha256": "ED34DD8E3F0A78DBAF00D0444CE8E285B015B765379C2E17880455F70370F8E9",
+  "electronVersion": "45.5.0",
+  "electronArchive": "electron-v45.5.0-win32-x64.zip",
+  "electronZipSha256": "20155C8B8AA5B1F575F3757BDF21490E0BAC2F19A65A26CE9BA99BCF9F2C69BD",
+  "cacheDirectories": [
+    "7zip@1.0.0",
+    "nsis-3.0.4.1",
+    "nsis-resources-3.4.1"
+  ]
+}

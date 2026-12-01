@@ -1,0 +1,44 @@
+{
+  "name": "wechat-notion-publisher",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -H 127.0.0.1 -p 3000",
+    "build": "next build",
+    "start": "next start -H 127.0.0.1 -p 3000",
+    "lint": "eslint",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "desktop:package": "powershell.exe -NoProfile -File scripts/package-desktop.ps1"
+  },
+  "dependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-html": "6.4.12",
+    "@codemirror/lang-markdown": "6.5.2",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
+    "@notionhq/client": "5.32.0",
+    "cheerio": "1.0.0",
+    "highlight.js": "11.10.0",
+    "juice": "11.0.0",
+    "lucide-react": "0.511.0",
+    "marked": "15.0.12",
+    "next": "15.5.29",
+    "react": "19.1.10",
+    "react-dom": "19.1.10",
+    "sanitize-html": "2.18.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.1.7",
+    "@types/node": "22.15.18",
+    "@types/react": "19.1.4",
+    "@types/react-dom": "19.1.5",
+    "@types/sanitize-html": "2.16.0",
+    "eslint": "9.27.0",
+    "eslint-config-next": "15.5.29",
+    "tailwindcss": "4.1.7",
+    "tsx": "4.19.4",
+    "typescript": "5.8.3"
+  }
+}
