@@ -14,6 +14,7 @@ import {
 import { StudioField } from "../workbench-ui";
 import { AiCopilotPane } from "./ai-copilot-pane";
 import { AiLayoutComposer } from "./ai-layout-composer";
+import type { MarkdownSelectionSnapshot } from "./markdown-editor-surface";
 import { PublishCheckPanel, type ThemeSummaryView } from "./preview-publish-pane";
 import { ThemeCardGallery } from "./theme-card-gallery";
 import type {
@@ -26,6 +27,13 @@ import type {
 } from "@/lib/types";
 
 export type EditorToolTab = "meta" | "theme" | "check" | "ai";
+
+export interface PendingQuickRewrite {
+  id: number;
+  instruction: string;
+  autoRun: boolean;
+  selection: MarkdownSelectionSnapshot;
+}
 
 const TAB_META: Array<{ id: EditorToolTab; label: string; icon: typeof FileSliders }> = [
   { id: "meta", label: "文章信息", icon: FileSliders },
@@ -59,6 +67,13 @@ export function EditorToolDrawer({
   historyActionRef,
   onPatchDraft,
   onApplyAiCandidate,
+  markdownSelection,
+  pendingQuickRewrite,
+  onClearPendingQuickRewrite,
+  onEnsureSavedForAi,
+  onInsertAtCaret,
+  onInsertPersonaSnippet,
+  onJumpToMarkdownLine,
   onInsertMotif,
   onStatusBanner,
   onRefreshOperations,
@@ -84,6 +99,13 @@ export function EditorToolDrawer({
   historyActionRef: RefObject<HTMLButtonElement | null>;
   onPatchDraft: (patch: Partial<LocalDraft>) => void;
   onApplyAiCandidate: (candidate: AiCandidateRecord, payload: Record<string, unknown>) => Promise<boolean>;
+  markdownSelection: MarkdownSelectionSnapshot | null;
+  pendingQuickRewrite: PendingQuickRewrite | null;
+  onClearPendingQuickRewrite: () => void;
+  onEnsureSavedForAi: () => Promise<LocalDraft | null>;
+  onInsertAtCaret: (text: string) => boolean;
+  onInsertPersonaSnippet: (position: "start" | "end", snippet: string) => void;
+  onJumpToMarkdownLine: (line: number, column: number, length: number) => void;
   onInsertMotif: (file: File, label: string) => void;
   onStatusBanner: (banner: { type: "info" | "success" | "error"; text: string }) => void;
   onRefreshOperations: (draftId: string) => void;
@@ -92,6 +114,12 @@ export function EditorToolDrawer({
   onNavigateSettings: (event: { preventDefault: () => void }) => void;
 }) {
   const [aiLayout, setAiLayout] = useState(false);
+
+  useEffect(() => {
+    if (pendingQuickRewrite) {
+      setAiLayout(false);
+    }
+  }, [pendingQuickRewrite]);
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -256,9 +284,21 @@ export function EditorToolDrawer({
             <AiLayoutComposer draft={activeDraft} dirty={dirty} providers={aiProviders}
               onApply={onApplyAiCandidate} onNavigateSettings={onNavigateSettings} />
           ) : (
-            <AiCopilotPane activeDraft={activeDraft} dirty={dirty} aiProviders={aiProviders}
-              onApplyCandidate={onApplyAiCandidate} onStatusBanner={onStatusBanner}
-              onSettingsNavigate={onNavigateSettings} />
+            <AiCopilotPane
+              activeDraft={activeDraft}
+              dirty={dirty}
+              aiProviders={aiProviders}
+              markdownSelection={markdownSelection}
+              pendingQuickRewrite={pendingQuickRewrite}
+              onClearPendingQuickRewrite={onClearPendingQuickRewrite}
+              onEnsureSavedForAi={onEnsureSavedForAi}
+              onInsertAtCaret={onInsertAtCaret}
+              onInsertPersonaSnippet={onInsertPersonaSnippet}
+              onJumpToMarkdownLine={onJumpToMarkdownLine}
+              onApplyCandidate={onApplyAiCandidate}
+              onStatusBanner={onStatusBanner}
+              onSettingsNavigate={onNavigateSettings}
+            />
           )}
         </>
       )}

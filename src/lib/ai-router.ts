@@ -1,7 +1,18 @@
 import crypto from "node:crypto";
 import { getAiTaskAvailability, isMarkdownAiTask } from "./ai-presets";
 import { saveImageBufferAsAsset } from "./assets";
-import { getAiProviderWithKey, getDraft, newId } from "./db";
+import {
+  locateQuoteInMarkdown,
+  runLocalComplianceAudit,
+} from "./compliance-check";
+import {
+  appendAiChatTurn,
+  getAiPersona,
+  getAiProviderWithKey,
+  getDraft,
+  listAiChatMessages,
+  newId,
+} from "./db";
 import { guardedFetch } from "./env-isolation";
 import { hasWechatBodyContent, renderActiveDraftBody, sanitizeAndInspectHtml } from "./renderer";
 import {
@@ -11,8 +22,14 @@ import {
 } from "./security";
 import type {
   AiCandidateRecord,
+  AiChatMessageRecord,
+  AiProviderRecord,
   AiTaskType,
+  ComplianceIssue,
+  ComplianceIssueCategory,
+  LocalDraft,
   ParagraphAnchor,
+  SelectionAnchor,
 } from "./types";
 
 export const COVER_TARGET_ASPECT_RATIO = 2.35;
@@ -193,6 +210,17 @@ export interface RunAiTaskOptions {
   timeoutMs?: number;
 }
 
+function shouldUseProviderTemperature(url: string, model: string): boolean {
+  // Official GPT-6.2 and Kimi K3 sampling rules do not apply to custom relays.
+  const endpoint = url.toLowerCase();
+  return (
+    (endpoint === "https://api.openai.com/v1/chat/completions" &&
+      (model === "gpt-6-luna" || model.startsWith("gpt-6.2-"))) ||
+    (endpoint === "https://api.moonshot.cn/v1/chat/completions" &&
+      /^kimi-k3(?:\.1-pro(?:-highspeed)?)?$/.test(model))
+  );
+}
+
 async function callTextProvider(params: {
   kind: "openai_compatible" | "gemini";
   baseUrl: string;
@@ -261,15 +289,7 @@ async function callTextProvider(params: {
     const url = base.endsWith("/chat/completions")
       ? base
       : `${base}/chat/completions`;
-    // Official GPT-6.2 and Kimi K3 sampling rules do not apply to custom relays.
-    const endpoint = url.toLowerCase();
-    const useProviderTemperature = (
-      endpoint === "https://api.openai.com/v1/chat/completions" &&
-      (model === "gpt-6-luna" || model.startsWith("gpt-6.2-"))
-    ) || (
-      endpoint === "https://api.moonshot.cn/v1/chat/completions" &&
-      /^kimi-k3(?:\.1-pro(?:-highspeed)?)?$/.test(model)
-    );
+    const useProviderTemperature = shouldUseProviderTemperature(url, model);
     const res = await guardedFetch(
       url,
       {
@@ -749,4 +769,672 @@ export async function runAiTask(
   }
 
   throw new Error(`不支持的 AI 任务类型: ${String(params.taskType)}`);
+}
+
+// ============================================================
+// AI Copilot 2.0: Selection Rewrite, SSE Streaming & Audit
+// ============================================================
+
+export class AiRouteHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function computeSelectionTextHash(text: string): string {
+  return crypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+/**
+ * Replaces ONLY [anchor.from, anchor.to) in Markdown after verifying exact content hash (R05).
+ */
+export function applySelectionRewrite(params: {
+  markdown: string;
+  anchor: SelectionAnchor;
+  replacement: string;
+}): string {
+  const { markdown, anchor, replacement } = params;
+  if (
+    !Number.isInteger(anchor.from) ||
+    !Number.isInteger(anchor.to) ||
+    anchor.from < 0 ||
+    anchor.to <= anchor.from ||
+    anchor.to > markdown.length
+  ) {
+    throw new Error("选区范围已失效，禁止自动替换；候选内容已保留供手动复制。");
+  }
+  const actualSlice = markdown.slice(anchor.from, anchor.to);
+  const actualHash = computeSelectionTextHash(actualSlice);
+  if (actualHash !== anchor.selectedTextHash) {
+    throw new Error("所选段落内容已变更，禁止自动覆盖；候选内容已保留供手动对比。");
+  }
+  const sep = markdown.includes("\r\n") ? "\r\n" : "\n";
+  const normalizedReplacement = replacement.replace(/\r?\n/g, sep);
+  return markdown.slice(0, anchor.from) + normalizedReplacement + markdown.slice(anchor.to);
+}
+
+function resolvePersonaPromptSuffix(personaId?: string): string {
+  if (!personaId) return "";
+  const persona = getAiPersona(personaId);
+  if (!persona || !persona.systemPrompt.trim()) return "";
+  return `\n\n【写作人设风格要求（${persona.name}）】：${persona.systemPrompt.trim()}`;
+}
+
+export interface StreamAiRequestParams {
+  action: "selection_rewrite" | "polish" | "chat";
+  draftId: string;
+  expectedRevision?: number;
+  providerId: string;
+  personaId?: string;
+  instruction?: string;
+  selection?: { from: number; to: number; selectedText: string };
+  message?: string;
+  includeDraftContext?: boolean;
+}
+
+interface PreparedStreamSession {
+  action: "selection_rewrite" | "polish" | "chat";
+  requestId: string;
+  draft: LocalDraft;
+  provider: AiProviderRecord;
+  apiKey: string;
+  personaId?: string;
+  selectionAnchor?: SelectionAnchor;
+  userMessageText?: string;
+  systemPrompt: string;
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+}
+
+/**
+ * Validates draft, revision, selection anchor, and provider BEFORE opening any external stream.
+ */
+export function prepareStreamAiSession(
+  params: StreamAiRequestParams
+): PreparedStreamSession {
+  const draft = getDraft(params.draftId);
+  if (!draft) {
+    throw new AiRouteHttpError(404, "草稿不存在。");
+  }
+
+  const providerEntry = getAiProviderWithKey(params.providerId);
+  if (!providerEntry) {
+    throw new AiRouteHttpError(400, "所选 AI Provider 不存在或尚未配置 API Key。");
+  }
+  const { provider, apiKey } = providerEntry;
+  const roleCheckTask: AiTaskType =
+    params.action === "selection_rewrite" ? "selection_rewrite" : "polish";
+  if (getAiTaskAvailability(provider, roleCheckTask) === "incompatible") {
+    throw new AiRouteHttpError(
+      400,
+      "该模型未分配或不支持当前文本写作任务；请到连接设置检查任务与模型。"
+    );
+  }
+
+  const personaSuffix = resolvePersonaPromptSuffix(params.personaId);
+  const requestId = newId("aistream");
+
+  if (params.action === "selection_rewrite") {
+    if (
+      params.expectedRevision === undefined ||
+      !Number.isInteger(params.expectedRevision) ||
+      params.expectedRevision < 1
+    ) {
+      throw new AiRouteHttpError(400, "划词局部改写必须提供有效的已保存修订号 expectedRevision。");
+    }
+    if (draft.revision !== params.expectedRevision) {
+      throw new AiRouteHttpError(
+        409,
+        `草稿版本已变更（当前 v${draft.revision}，请求 v${params.expectedRevision}），请先保存后再发起局部改写。`
+      );
+    }
+    if (draft.activeMode !== "markdown") {
+      throw new AiRouteHttpError(409, "划词局部改写仅支持 Markdown 编辑模式。");
+    }
+    const sel = params.selection;
+    if (
+      !sel ||
+      !Number.isInteger(sel.from) ||
+      !Number.isInteger(sel.to) ||
+      sel.from < 0 ||
+      sel.to <= sel.from ||
+      sel.to > draft.markdown.length
+    ) {
+      throw new AiRouteHttpError(400, "请先在 Markdown 编辑器中选择需要改写的有效文本。");
+    }
+    const selectedSlice = draft.markdown.slice(sel.from, sel.to);
+    if (selectedSlice.length > 6000) {
+      throw new AiRouteHttpError(400, "单次划词局部改写不能超过 6000 字符。");
+    }
+    if (selectedSlice !== sel.selectedText) {
+      throw new AiRouteHttpError(
+        409,
+        "当前选区内容与已保存草稿不一致，请先保存后再重新划词改写。"
+      );
+    }
+
+    const selectionAnchor: SelectionAnchor = {
+      from: sel.from,
+      to: sel.to,
+      selectedTextHash: computeSelectionTextHash(selectedSlice),
+      excerpt: selectedSlice.replace(/\s+/g, " ").trim().slice(0, 48),
+    };
+    const beforeCtx = draft.markdown.slice(Math.max(0, sel.from - 300), sel.from);
+    const afterCtx = draft.markdown.slice(sel.to, Math.min(draft.markdown.length, sel.to + 300));
+    const instruction =
+      params.instruction?.trim() || "优化流畅度、去除生硬 AI 腔，保持原意与上下文衔接自然。";
+
+    return {
+      action: "selection_rewrite",
+      requestId,
+      draft,
+      provider,
+      apiKey,
+      personaId: params.personaId,
+      selectionAnchor,
+      systemPrompt:
+        "你是资深微信公众号编辑。请只输出替换选中片段后的 Markdown 文本，不要输出解释、不要加多余引号或代码块围栏，不得修改或删除选区内的 `asset://` 或图片引用。" +
+        personaSuffix,
+      messages: [
+        {
+          role: "user",
+          content: [
+            `文章标题：${draft.title}`,
+            `改写要求：${instruction}`,
+            beforeCtx ? `上文参考（仅作衔接参考，不要重复输出）：\n${beforeCtx}` : "",
+            `【需要改写的选中片段】：\n${selectedSlice}`,
+            afterCtx ? `下文参考（仅作衔接参考，不要重复输出）：\n${afterCtx}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+        },
+      ],
+    };
+  }
+
+  if (params.action === "polish") {
+    if (
+      params.expectedRevision === undefined ||
+      !Number.isInteger(params.expectedRevision) ||
+      params.expectedRevision < 1
+    ) {
+      throw new AiRouteHttpError(400, "整篇润色必须提供有效的已保存修订号 expectedRevision。");
+    }
+    if (draft.revision !== params.expectedRevision) {
+      throw new AiRouteHttpError(
+        409,
+        `草稿版本已变更（当前 v${draft.revision}，请求 v${params.expectedRevision}），请先保存后再发起润色。`
+      );
+    }
+    if (draft.activeMode !== "markdown") {
+      throw new AiRouteHttpError(409, "整篇 Markdown 润色仅支持 Markdown 模式。");
+    }
+    const styleNote = params.instruction?.trim()
+      ? `用户风格要求：${params.instruction.trim()}`
+      : "润色流畅度、去除生硬 AI 腔，保留原意、事实与全部图片/代码块链接。";
+    return {
+      action: "polish",
+      requestId,
+      draft,
+      provider,
+      apiKey,
+      personaId: params.personaId,
+      systemPrompt:
+        "你是资深微信公众号编辑。只返回润色后的 Markdown 正文，不附加解释，不得修改或删除任何 `asset://` 或图片引用。" +
+        personaSuffix,
+      messages: [
+        {
+          role: "user",
+          content: `${styleNote}\n\n文章标题：${draft.title}\n\n原文 Markdown：\n${draft.markdown}`,
+        },
+      ],
+    };
+  }
+
+  // Multi-turn draft chat
+  const userMessageText = (params.message ?? "").trim();
+  if (!userMessageText) {
+    throw new AiRouteHttpError(400, "请输入要向 AI 写作助理提问或讨论的内容。");
+  }
+  if (userMessageText.length > 4000) {
+    throw new AiRouteHttpError(400, "单条对话消息不能超过 4000 字符。");
+  }
+
+  const includeContext = params.includeDraftContext !== false;
+  const recentHistory = listAiChatMessages(draft.id, 20);
+  const contextNote = includeContext
+    ? `\n\n【当前草稿上下文（仅作参考，请勿编造未提供的事实）】：\n标题：${draft.title}\n正文（前 6000 字）：\n${draft.markdown.slice(0, 6000)}`
+    : "";
+
+  const historyMsgs: Array<{ role: "user" | "assistant"; content: string }> =
+    recentHistory.map((m) => ({ role: m.role, content: m.content }));
+  historyMsgs.push({ role: "user", content: userMessageText });
+
+  return {
+    action: "chat",
+    requestId,
+    draft,
+    provider,
+    apiKey,
+    personaId: params.personaId,
+    userMessageText,
+    systemPrompt:
+      "你是资深微信公众号创作副驾驶。围绕用户当前草稿提供具体、直接、可落地的写作建议、大纲、开头钩子或改写示范；回答使用清晰的 Markdown，避免空话套话。" +
+      personaSuffix +
+      contextNote,
+    messages: historyMsgs,
+  };
+}
+
+export async function openUpstreamTextStream(
+  session: PreparedStreamSession,
+  opts: RunAiTaskOptions = {}
+): Promise<{
+  response: Response;
+  cleanup: () => void;
+  abort: () => void;
+  signal: AbortSignal;
+}> {
+  const totalTimeoutMs = opts.timeoutMs ?? 180_000;
+  const connectTimeoutMs = Math.min(60_000, totalTimeoutMs);
+  const controller = new AbortController();
+  const totalTimer = setTimeout(() => controller.abort(), totalTimeoutMs);
+  let connectTimer: ReturnType<typeof setTimeout> | null = setTimeout(
+    () => controller.abort(),
+    connectTimeoutMs
+  );
+  const onExternalAbort = () => controller.abort();
+  opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  const clearConnectTimer = () => {
+    if (connectTimer !== null) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  };
+  const cleanup = () => {
+    clearConnectTimer();
+    clearTimeout(totalTimer);
+    opts.signal?.removeEventListener("abort", onExternalAbort);
+  };
+  const abort = () => {
+    controller.abort();
+    cleanup();
+  };
+
+  try {
+    const model = session.provider.modelId.trim();
+    if (!model) {
+      cleanup();
+      throw new AiRouteHttpError(400, "请先在设置中为所选 AI Provider 填写模型 ID。");
+    }
+
+    if (session.provider.kind === "gemini") {
+      const base = (
+        session.provider.baseUrl || "https://generativelanguage.googleapis.com"
+      ).replace(/\/$/, "");
+      const url = `${base}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+      const contents = session.messages.map((m) => ({
+        role: m.role === "assistant" ? "model" : "user",
+        parts: [{ text: m.content }],
+      }));
+      const res = await guardedFetch(
+        url,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": session.apiKey,
+          },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: session.systemPrompt }] },
+            contents,
+          }),
+          signal: controller.signal,
+        },
+        opts.customFetch
+      );
+      clearConnectTimer();
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        cleanup();
+        throw new AiRouteHttpError(
+          res.status >= 400 && res.status < 600 ? 502 : 400,
+          `Gemini 流式请求失败 (HTTP ${res.status}): ${redactSecrets(errText.slice(0, 240))}`
+        );
+      }
+      return { response: res, cleanup, abort, signal: controller.signal };
+    }
+
+    const base = (session.provider.baseUrl || "https://api.openai.com/v1").replace(/\/$/, "");
+    const url = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
+    const useProviderTemperature = shouldUseProviderTemperature(url, model);
+    const res = await guardedFetch(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          stream: true,
+          messages: [
+            { role: "system", content: session.systemPrompt },
+            ...session.messages,
+          ],
+          ...(useProviderTemperature ? {} : { temperature: 0.6 }),
+        }),
+        signal: controller.signal,
+      },
+      opts.customFetch
+    );
+    clearConnectTimer();
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      cleanup();
+      throw new AiRouteHttpError(
+        res.status >= 400 && res.status < 600 ? 502 : 400,
+        `模型流式请求失败 (HTTP ${res.status}): ${redactSecrets(errText.slice(0, 240))}`
+      );
+    }
+    return { response: res, cleanup, abort, signal: controller.signal };
+  } catch (err) {
+    cleanup();
+    if (controller.signal.aborted) {
+      throw new AiRouteHttpError(
+        499,
+        opts.signal?.aborted
+          ? "已取消本次 AI 请求，原文未作任何改动。"
+          : "AI 模型流式请求超时或连接中断，原文未作任何改动。"
+      );
+    }
+    throw err;
+  }
+}
+
+function extractDeltaTextFromSsePayload(
+  kind: "openai_compatible" | "gemini",
+  rawData: string
+): string {
+  const trimmed = rawData.trim();
+  if (!trimmed || trimmed === "[DONE]") return "";
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (kind === "gemini") {
+      const candidates = parsed.candidates as
+        | Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        | undefined;
+      return (
+        candidates?.[0]?.content?.parts
+          ?.map((p) => p.text ?? "")
+          .join("") ?? ""
+      );
+    }
+    const choices = parsed.choices as
+      | Array<{ delta?: { content?: string }; message?: { content?: string } }>
+      | undefined;
+    return choices?.[0]?.delta?.content ?? choices?.[0]?.message?.content ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export async function consumeUpstreamTextStream(
+  session: PreparedStreamSession,
+  upstream: Response,
+  onDelta: (chunk: string) => void
+): Promise<string> {
+  // Some OpenAI-compatible relays ignore `stream: true` and respond with a single JSON payload.
+  const contentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.includes("application/json") && !contentType.includes("text/event-stream")) {
+    const rawJson = await upstream.text();
+    const text = extractDeltaTextFromSsePayload(session.provider.kind, rawJson);
+    if (text) {
+      onDelta(text);
+    }
+    return text;
+  }
+
+  if (!upstream.body) {
+    throw new Error("上游模型响应不包含可读数据流。");
+  }
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let fullText = "";
+
+  const flushFrame = (frame: string) => {
+    const lines = frame.split(/\r?\n/);
+    const dataParts: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith("data:")) {
+        dataParts.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataParts.length === 0) return;
+    const payload = dataParts.join("\n").trim();
+    const delta = extractDeltaTextFromSsePayload(session.provider.kind, payload);
+    if (delta) {
+      fullText += delta;
+      onDelta(delta);
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() ?? "";
+        for (const frame of parts) {
+          flushFrame(frame);
+        }
+      }
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const frame of buffer.split(/\r?\n\r?\n/)) {
+            if (frame.trim()) flushFrame(frame);
+          }
+        }
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return fullText;
+}
+
+export function finalizeStreamAiResult(
+  session: PreparedStreamSession,
+  rawFullText: string
+):
+  | { kind: "candidate"; candidate: AiCandidateRecord }
+  | {
+      kind: "chat";
+      userMessage: AiChatMessageRecord;
+      assistantMessage: AiChatMessageRecord;
+    } {
+  const cleaned = stripCodeFence(rawFullText);
+  if (!cleaned.trim()) {
+    throw new Error("模型返回正文为空，请检查模型 ID 与账户配额。");
+  }
+
+  const createdAt = new Date().toISOString();
+  if (session.action === "selection_rewrite") {
+    return {
+      kind: "candidate",
+      candidate: {
+        candidateId: newId("aicand"),
+        taskType: "selection_rewrite",
+        draftId: session.draft.id,
+        baseRevision: session.draft.revision,
+        targetMode: "markdown",
+        providerId: session.provider.id,
+        providerName: session.provider.name,
+        modelId: session.provider.modelId,
+        createdAt,
+        rewrittenSelection: cleaned,
+        selectionAnchor: session.selectionAnchor,
+        personaId: session.personaId,
+        summaryNote: "局部改写候选已绑定当前修订号与选区哈希，需确认后才替换原选区。",
+      },
+    };
+  }
+
+  if (session.action === "polish") {
+    return {
+      kind: "candidate",
+      candidate: {
+        candidateId: newId("aicand"),
+        taskType: "polish",
+        draftId: session.draft.id,
+        baseRevision: session.draft.revision,
+        targetMode: "markdown",
+        providerId: session.provider.id,
+        providerName: session.provider.name,
+        modelId: session.provider.modelId,
+        createdAt,
+        polishedMarkdown: cleaned,
+        personaId: session.personaId,
+        summaryNote: "候选基于已保存版本流式生成，应用前请核对差异；若期间编辑过原文，将禁止自动覆盖。",
+      },
+    };
+  }
+
+  const savedTurn = appendAiChatTurn(
+    session.draft.id,
+    {
+      content: session.userMessageText ?? "",
+      personaId: session.personaId ?? null,
+    },
+    {
+      content: rawFullText.trim(),
+      providerName: session.provider.name,
+      modelId: session.provider.modelId,
+      personaId: session.personaId ?? null,
+    }
+  );
+  return {
+    kind: "chat",
+    userMessage: savedTurn.userMessage,
+    assistantMessage: savedTurn.assistantMessage,
+  };
+}
+
+const ALLOWED_AUDIT_CATEGORIES = new Set<ComplianceIssueCategory>([
+  "ad_law",
+  "wechat_policy",
+  "ai_cliche",
+  "structure",
+  "logic_fact",
+]);
+
+function parseAiAuditJson(
+  rawText: string,
+  markdown: string
+): { summary: string; aiIssues: ComplianceIssue[] } {
+  const match = rawText.match(/\{[\s\S]*\}/);
+  if (!match) {
+    return { summary: rawText.trim().slice(0, 200) || "AI 审稿已完成。", aiIssues: [] };
+  }
+  try {
+    const parsed = JSON.parse(match[0]) as {
+      summary?: unknown;
+      issues?: Array<Record<string, unknown>>;
+    };
+    const summary = String(parsed.summary ?? "AI 语义深审已完成。").trim();
+    const rawIssues = Array.isArray(parsed.issues) ? parsed.issues : [];
+    const aiIssues: ComplianceIssue[] = rawIssues.slice(0, 20).map((item, idx) => {
+      const sevRaw = String(item.severity ?? "medium").toLowerCase();
+      const severity: "high" | "medium" | "info" =
+        sevRaw === "high" || sevRaw === "info" ? sevRaw : "medium";
+      const catRaw = String(item.category ?? "logic_fact") as ComplianceIssueCategory;
+      const category: ComplianceIssueCategory = ALLOWED_AUDIT_CATEGORIES.has(catRaw)
+        ? catRaw
+        : "logic_fact";
+      const quote = String(item.quote ?? "").trim();
+      const loc = locateQuoteInMarkdown(markdown, quote);
+      return {
+        id: `ai_audit_${idx + 1}`,
+        source: "ai_audit",
+        severity,
+        category,
+        matchedText: quote || "全文建议",
+        message: String(item.message ?? "建议优化此处表述。").trim(),
+        suggestion: String(item.suggestion ?? "可结合上下文补充事实或精简表达。").trim(),
+        line: loc?.line ?? 0,
+        column: loc?.column ?? 1,
+        length: loc?.length ?? quote.length,
+      };
+    });
+    return { summary, aiIssues };
+  } catch {
+    return { summary: "AI 返回审稿内容未能解析为 JSON，建议重试或更换模型。", aiIssues: [] };
+  }
+}
+
+/**
+ * Two-stage pre-publish audit: runs local zero-network rules + optional AI semantic audit.
+ */
+export async function runAiSemanticAudit(
+  params: {
+    draftId: string;
+    providerId: string;
+    personaId?: string;
+  },
+  opts: RunAiTaskOptions = {}
+): Promise<{
+  localIssues: ComplianceIssue[];
+  aiIssues: ComplianceIssue[];
+  summary: string;
+  providerName: string;
+  modelId: string;
+}> {
+  const draft = getDraft(params.draftId);
+  if (!draft) {
+    throw new AiRouteHttpError(404, "草稿不存在。");
+  }
+  const localIssues = runLocalComplianceAudit({
+    title: draft.title,
+    digest: draft.digest,
+    markdown: draft.markdown,
+  });
+
+  const providerEntry = getAiProviderWithKey(params.providerId);
+  if (!providerEntry) {
+    throw new AiRouteHttpError(400, "所选 AI Provider 不存在或尚未配置 API Key。");
+  }
+  const { provider, apiKey } = providerEntry;
+  if (getAiTaskAvailability(provider, "polish") === "incompatible") {
+    throw new AiRouteHttpError(400, "该模型不支持文本审稿任务，请选用文本写作模型。");
+  }
+
+  const personaSuffix = resolvePersonaPromptSuffix(params.personaId);
+  const rawOut = await callTextProvider({
+    kind: provider.kind,
+    baseUrl: provider.baseUrl,
+    modelId: provider.modelId,
+    apiKey,
+    systemPrompt:
+      '你是严谨的微信公众号主编与合规审稿人。请审查稿件的广告法/平台合规隐患、逻辑漏洞、缺少依据的断言以及生硬 AI 腔，严格返回 JSON：{"summary":"一句话总评","issues":[{"severity":"high|medium|info","category":"ad_law|wechat_policy|ai_cliche|structure|logic_fact","quote":"原文中准确出现的一小段原句","message":"具体问题","suggestion":"可执行修改建议"}]}。若无问题返回空数组 issues:[]。' +
+      personaSuffix,
+    userPrompt: `文章标题：${draft.title}\n摘要：${draft.digest}\n\n正文（前 6000 字）：\n${draft.markdown.slice(0, 6000)}`,
+    opts,
+  });
+
+  const parsed = parseAiAuditJson(rawOut, draft.markdown);
+  return {
+    localIssues,
+    aiIssues: parsed.aiIssues,
+    summary: parsed.summary,
+    providerName: provider.name,
+    modelId: provider.modelId,
+  };
 }

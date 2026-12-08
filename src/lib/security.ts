@@ -87,6 +87,7 @@ export function redactSecrets(input: string): string {
     .replace(/(Bearer\s+)[A-Za-z0-9._\-]+/gi, "$1[REDACTED]")
     .replace(/(ntn_|secret_)[A-Za-z0-9_\-]+/g, "[REDACTED_NOTION_TOKEN]")
     .replace(/(sk-)[A-Za-z0-9_\-]{10,}/g, "[REDACTED_API_KEY]")
+    .replace(/AIza[0-9A-Za-z_\-]{20,}/g, "[REDACTED_API_KEY]")
     .replace(/([?&](?:X-Amz-Signature|X-Amz-Credential|Signature|token)=)[^&\s"']+/gi, "$1[REDACTED]");
 }
 

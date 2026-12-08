@@ -38,6 +38,12 @@ export interface SlashTriggerState {
   left: number;
 }
 
+export interface MarkdownSelectionSnapshot {
+  from: number;
+  to: number;
+  text: string;
+}
+
 export interface MarkdownEditorHandle {
   applyFormat: (action: MarkdownFormatAction) => void;
   insertAtCursor: (text: string) => void;
@@ -106,6 +112,7 @@ export const MarkdownEditorSurface = forwardRef<
     onChange: (next: string) => void;
     placeholder?: string;
     onSlashStateChange?: (state: SlashTriggerState | null) => void;
+    onSelectionChange?: (selection: MarkdownSelectionSnapshot | null) => void;
     onLocalImageFile?: (file: File) => void;
     onRejectedDropOrPaste?: (message: string) => void;
   }
@@ -116,6 +123,7 @@ export const MarkdownEditorSurface = forwardRef<
     onChange,
     placeholder,
     onSlashStateChange,
+    onSelectionChange,
     onLocalImageFile,
     onRejectedDropOrPaste,
   },
@@ -131,10 +139,13 @@ export const MarkdownEditorSurface = forwardRef<
 
   const onChangeRef = useRef(onChange);
   const onSlashRef = useRef(onSlashStateChange);
+  const onSelectionRef = useRef(onSelectionChange);
   const onImageFileRef = useRef(onLocalImageFile);
   const onRejectedRef = useRef(onRejectedDropOrPaste);
+  const lastSelectionRef = useRef<MarkdownSelectionSnapshot | null>(null);
   onChangeRef.current = onChange;
   onSlashRef.current = onSlashStateChange;
+  onSelectionRef.current = onSelectionChange;
   onImageFileRef.current = onLocalImageFile;
   onRejectedRef.current = onRejectedDropOrPaste;
 
@@ -284,6 +295,28 @@ export const MarkdownEditorSurface = forwardRef<
           }
           if (!isHtml && (update.docChanged || update.selectionSet)) {
             onSlashRef.current?.(computeSlashState(update.view));
+            const sel = update.state.selection.main;
+            let nextSelection: MarkdownSelectionSnapshot | null = null;
+            if (!update.view.composing && !sel.empty) {
+              const selectedText = update.state.sliceDoc(sel.from, sel.to);
+              if (selectedText.trim().length >= 2) {
+                const rawFrom = update.state.sliceDoc(0, sel.from).length;
+                const rawTo = rawFrom + selectedText.length;
+                nextSelection = { from: rawFrom, to: rawTo, text: selectedText };
+              }
+            }
+            const prev = lastSelectionRef.current;
+            const changed =
+              (prev === null) !== (nextSelection === null) ||
+              (prev !== null &&
+                nextSelection !== null &&
+                (prev.from !== nextSelection.from ||
+                  prev.to !== nextSelection.to ||
+                  prev.text !== nextSelection.text));
+            if (changed) {
+              lastSelectionRef.current = nextSelection;
+              onSelectionRef.current?.(nextSelection);
+            }
           }
         }),
       ],
@@ -315,6 +348,8 @@ export const MarkdownEditorSurface = forwardRef<
     return () => {
       delete host.__cm6Inspect;
       onSlashRef.current?.(null);
+      lastSelectionRef.current = null;
+      onSelectionRef.current?.(null);
       view.destroy();
       viewRef.current = null;
     };

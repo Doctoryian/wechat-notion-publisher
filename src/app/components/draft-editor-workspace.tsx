@@ -26,11 +26,12 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { EditorToolDrawer, type EditorToolTab } from "./editor-tool-drawer";
+import { EditorToolDrawer, type EditorToolTab, type PendingQuickRewrite } from "./editor-tool-drawer";
 import { HtmlSourceTools } from "./html-source-tools";
 import {
   MarkdownEditorSurface,
   type MarkdownEditorHandle,
+  type MarkdownSelectionSnapshot,
   type SlashTriggerState,
 } from "./markdown-editor-surface";
 import {
@@ -53,6 +54,7 @@ import {
 import { APP_PRIOR_PAGE_SESSION_KEY, StudioShellHeader } from "./studio-shell";
 import { EmptyState, Segmented, StudioDialog } from "../workbench-ui";
 import { apiJson } from "@/lib/client-api";
+import { isMarkdownAiTask } from "@/lib/ai-presets";
 import {
   inspectLocalImageFile,
   isAcceptedLocalImageFile,
@@ -207,6 +209,9 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
 
   // A2: `/` slash command popover, late inline image receipt guard, and pure-local cover crop modal
   const [slashState, setSlashState] = useState<SlashTriggerState | null>(null);
+  const [markdownSelection, setMarkdownSelection] = useState<MarkdownSelectionSnapshot | null>(null);
+  const [pendingQuickRewrite, setPendingQuickRewrite] = useState<PendingQuickRewrite | null>(null);
+  const quickRewriteSeqRef = useRef<number>(0);
   const [pendingLateImage, setPendingLateImage] = useState<{
     draftId: string;
     assetRef: string;
@@ -310,6 +315,8 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     setPendingBackNav(false);
     setHtmlSwitchPrompt(false);
     setSlashState(null);
+    setMarkdownSelection(null);
+    setPendingQuickRewrite(null);
     setPendingLateImage(null);
   }, []);
 
@@ -544,7 +551,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     if (!isCurrentPage()) return false;
     if (!initial || initial.revision !== candidate.baseRevision ||
       dirtyRef.current || getConflict() || inFlightSaveRef.current || aiApplyInFlightRef.current ||
-      ((candidate.taskType === "polish" || candidate.taskType === "generate_inline_image") && initial.activeMode !== "markdown")
+      (isMarkdownAiTask(candidate.taskType) && initial.activeMode !== "markdown")
     ) {
       throw new Error("当前稿件已编辑、变更版本或正在保存。请先处理未保存内容，再决定是否应用候选。");
     }
@@ -753,6 +760,103 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     }
     return !dirtyRef.current;
   }, [handleSave]);
+
+  const ensureSavedForAi = useCallback(async (): Promise<LocalDraft | null> => {
+    if (conflictLatestRef.current) {
+      setStatusBanner({ type: "error", text: "存在版本冲突，请先处理冲突后再发起 AI 操作。" });
+      focusConflictAlert();
+      return null;
+    }
+    if (dirtyRef.current || inFlightSaveRef.current) {
+      const flushed = await flushBeforeLeavingCurrentDraft();
+      if (!flushed || conflictLatestRef.current || dirtyRef.current) {
+        setStatusBanner({
+          type: "error",
+          text: "保存未完成或存在版本冲突，已取消自动发起 AI；请先处理当前草稿状态。",
+        });
+        focusConflictAlert();
+        return null;
+      }
+    }
+    return activeDraftRef.current;
+  }, [flushBeforeLeavingCurrentDraft, focusConflictAlert]);
+
+  const handleQuickRewriteTrigger = useCallback(
+    async (instruction: string, autoRun: boolean) => {
+      const current = activeDraftRef.current;
+      if (!current || current.activeMode !== "markdown" || !markdownSelection) return;
+      const capturedSelection = { ...markdownSelection };
+      const saved = await ensureSavedForAi();
+      if (!saved || activeDraftRef.current?.id !== current.id) return;
+      if (activeDraftRef.current.activeMode !== "markdown") return;
+      setDrawerTab("ai");
+      setDrawerOpen(true);
+      if (typeof window !== "undefined" && window.innerWidth < 960) {
+        setNarrowPane("tools");
+      }
+      quickRewriteSeqRef.current += 1;
+      setPendingQuickRewrite({
+        id: quickRewriteSeqRef.current,
+        instruction,
+        autoRun,
+        selection: capturedSelection,
+      });
+    },
+    [ensureSavedForAi, markdownSelection]
+  );
+
+  const handleInsertAtCaret = useCallback((text: string): boolean => {
+    const current = activeDraftRef.current;
+    if (!current || current.activeMode !== "markdown" || !markdownEditorRef.current) {
+      setStatusBanner({ type: "error", text: "当前不是 Markdown 编辑模式，无法插入正文。" });
+      return false;
+    }
+    markdownEditorRef.current.insertAtCaret(text);
+    setStatusBanner({ type: "success", text: "已将 AI 内容插入当前光标位置。" });
+    return true;
+  }, []);
+
+  function handleInsertPersonaSnippet(position: "start" | "end", snippet: string) {
+    const current = activeDraftRef.current;
+    const trimmed = snippet.trim();
+    if (!current || !trimmed) return;
+    if (current.activeMode !== "markdown") {
+      setStatusBanner({ type: "error", text: "请先切回 Markdown 模式后再插入人设导语或结尾。" });
+      return;
+    }
+    const sep = current.markdown.includes("\r\n") ? "\r\n" : "\n";
+    const normalizedSnippet = trimmed.replace(/\r?\n/g, sep);
+    const body = current.markdown;
+    const nextMarkdown =
+      position === "start"
+        ? body.trim()
+          ? `${normalizedSnippet}${sep}${sep}${body}`
+          : normalizedSnippet
+        : body.trim()
+          ? `${body.replace(/(?:\r?\n)+$/, "")}${sep}${sep}${normalizedSnippet}`
+          : normalizedSnippet;
+    patchLocalDraft({ markdown: nextMarkdown });
+    setStatusBanner({
+      type: "success",
+      text: position === "start" ? "已将写作人设文首导语插入正文开头。" : "已将写作人设结尾引导插入正文末尾。",
+    });
+  }
+
+  const handleJumpToMarkdownLine = useCallback((line: number, column: number, length: number) => {
+    const current = activeDraftRef.current;
+    if (!current || current.activeMode !== "markdown") {
+      setStatusBanner({ type: "info", text: "当前为 HTML 精修模式，请切回 Markdown 查看行号定位。" });
+      return;
+    }
+    if (typeof window !== "undefined" && window.innerWidth < 960) {
+      setNarrowPane("editor");
+      requestAnimationFrame(() => {
+        markdownEditorRef.current?.jumpToLine(line, column, length);
+      });
+      return;
+    }
+    markdownEditorRef.current?.jumpToLine(line, column, length);
+  }, []);
 
   const navigateAwayFromBack = useCallback(
     (hadGuard: boolean) => {
@@ -2085,6 +2189,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
                     onChange={(next) => patchLocalDraft({ markdown: next })}
                     placeholder="在这里编写或粘贴 Markdown 正文…（输入 / 唤起快捷块，拖入或粘贴本机图片）"
                     onSlashStateChange={setSlashState}
+                    onSelectionChange={setMarkdownSelection}
                     onLocalImageFile={(file) => void handleUploadInlineImage(file)}
                     onRejectedDropOrPaste={(msg) =>
                       setStatusBanner({ type: "error", text: msg })
@@ -2126,6 +2231,87 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
               )}
             </div>
           </div>
+
+          {activeDraft.activeMode === "markdown" && markdownSelection && (
+            <div
+              className="ai-selection-bar"
+              data-testid="ai-selection-bar"
+              role="toolbar"
+              aria-label="划词 AI 快捷改写"
+            >
+              <span className="ai-selection-count">
+                <Sparkles size={13} aria-hidden="true" />
+                已选 {markdownSelection.text.trim().length} 字
+              </span>
+              <div className="ai-selection-actions">
+                <button
+                  type="button"
+                  className="ai-selection-btn"
+                  data-testid="ai-selection-deai"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() =>
+                    void handleQuickRewriteTrigger(
+                      "去 AI 味，消除模板套话，保留原意与事实，表达更像真人编辑口吻",
+                      true
+                    )
+                  }
+                >
+                  去 AI 味
+                </button>
+                <button
+                  type="button"
+                  className="ai-selection-btn"
+                  data-testid="ai-selection-expand"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() =>
+                    void handleQuickRewriteTrigger(
+                      "补充具体细节、论据或场景示例，扩写得更扎实丰满，保持原观点不变",
+                      true
+                    )
+                  }
+                >
+                  扩写丰富
+                </button>
+                <button
+                  type="button"
+                  className="ai-selection-btn"
+                  data-testid="ai-selection-condense"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() =>
+                    void handleQuickRewriteTrigger(
+                      "删除冗余词句，精简凝练，保留核心信息与关键数据",
+                      true
+                    )
+                  }
+                >
+                  精简凝练
+                </button>
+                <button
+                  type="button"
+                  className="ai-selection-btn"
+                  data-testid="ai-selection-casual"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() =>
+                    void handleQuickRewriteTrigger(
+                      "改写成更自然口语化的公众号表达，顺口好读但不失专业度",
+                      true
+                    )
+                  }
+                >
+                  更口语
+                </button>
+                <button
+                  type="button"
+                  className="ai-selection-btn ai-selection-btn-custom"
+                  data-testid="ai-selection-custom"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void handleQuickRewriteTrigger("", false)}
+                >
+                  自定义改写
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="wb-editor-foot">
             <span>
@@ -2182,6 +2368,13 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
             historyActionRef={historyActionRef}
             onPatchDraft={patchLocalDraft}
             onApplyAiCandidate={applyAiCandidate}
+            markdownSelection={markdownSelection}
+            pendingQuickRewrite={pendingQuickRewrite}
+            onClearPendingQuickRewrite={() => setPendingQuickRewrite(null)}
+            onEnsureSavedForAi={ensureSavedForAi}
+            onInsertAtCaret={handleInsertAtCaret}
+            onInsertPersonaSnippet={handleInsertPersonaSnippet}
+            onJumpToMarkdownLine={handleJumpToMarkdownLine}
             onInsertMotif={(file, label) => void handleUploadInlineImage(file, label)}
             onStatusBanner={setStatusBanner}
             onRefreshOperations={(id) => void loadOperations(id)}

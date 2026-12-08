@@ -219,6 +219,7 @@ export function getAiPresetModelRoles(preset: AiProviderPreset, modelId: string)
 
 const ROLE_BY_TASK: Record<AiTaskType, (typeof AI_TASK_ROLE_OPTIONS)[number]["id"]> = {
   polish: "润色",
+  selection_rewrite: "润色",
   title_digest: "标题摘要",
   layout_html: "HTML排版",
   generate_cover: "生图",
@@ -226,7 +227,7 @@ const ROLE_BY_TASK: Record<AiTaskType, (typeof AI_TASK_ROLE_OPTIONS)[number]["id
 };
 
 export function isMarkdownAiTask(task: AiTaskType): boolean {
-  return task === "polish" || task === "generate_inline_image";
+  return task === "polish" || task === "selection_rewrite" || task === "generate_inline_image";
 }
 
 export function normalizeAiTaskRole(role: unknown): string | null {

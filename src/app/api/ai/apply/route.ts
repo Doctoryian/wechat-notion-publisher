@@ -1,5 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { insertImageAtParagraphAnchor } from "@/lib/ai-router";
+import { applySelectionRewrite, insertImageAtParagraphAnchor } from "@/lib/ai-router";
 import { getAsset, getDraft, updateDraftWithRevision } from "@/lib/db";
 import { hasWechatBodyContent, sanitizeAndInspectHtml } from "@/lib/renderer";
 import {
@@ -7,7 +7,7 @@ import {
   redactSecrets,
   validateLocalRequest,
 } from "@/lib/security";
-import type { AiTaskType, EditMode, ParagraphAnchor } from "@/lib/types";
+import type { AiTaskType, EditMode, ParagraphAnchor, SelectionAnchor } from "@/lib/types";
 
 /**
  * R05 Server-side AI Candidate Application Gate:
@@ -53,7 +53,9 @@ export async function POST(req: NextRequest) {
 
     // Strict R05 mode check for mode-sensitive tasks
     if (
-      (taskType === "polish" || taskType === "generate_inline_image") &&
+      (taskType === "polish" ||
+        taskType === "selection_rewrite" ||
+        taskType === "generate_inline_image") &&
       (current.activeMode !== "markdown" ||
         (expectedMode && current.activeMode !== expectedMode))
     ) {
@@ -80,6 +82,58 @@ export async function POST(req: NextRequest) {
           {
             conflict: true,
             error: "草稿已发生并发变更，未应用过期 AI 候选。",
+            latest: "latest" in res ? res.latest : undefined,
+          },
+          { status: 409 }
+        );
+      }
+      return NextResponse.json({ draft: res.draft });
+    }
+
+    if (taskType === "selection_rewrite") {
+      const replacement = String(body.rewrittenSelection ?? "");
+      if (!replacement.trim()) {
+        return NextResponse.json({ error: "局部改写候选内容为空。" }, { status: 400 });
+      }
+      const anchor = body.selectionAnchor as SelectionAnchor | undefined;
+      if (
+        !anchor ||
+        !Number.isInteger(anchor.from) ||
+        !Number.isInteger(anchor.to) ||
+        typeof anchor.selectedTextHash !== "string"
+      ) {
+        return NextResponse.json(
+          { error: "应用局部改写必须提供有效的选区锚点 selectionAnchor。" },
+          { status: 400 }
+        );
+      }
+
+      let nextMd: string;
+      try {
+        nextMd = applySelectionRewrite({
+          markdown: current.markdown,
+          anchor,
+          replacement,
+        });
+      } catch (anchorErr) {
+        return NextResponse.json(
+          {
+            conflict: true,
+            error: (anchorErr as Error).message,
+            latest: current,
+          },
+          { status: 409 }
+        );
+      }
+
+      const res = updateDraftWithRevision(draftId, baseRevision, {
+        markdown: nextMd,
+      });
+      if (!res.ok) {
+        return NextResponse.json(
+          {
+            conflict: true,
+            error: "草稿已发生并发变更，未应用过期局部改写候选。",
             latest: "latest" in res ? res.latest : undefined,
           },
           { status: 409 }

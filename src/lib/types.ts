@@ -31,6 +31,7 @@ export interface CustomThemeRecord {
 
 export type AiTaskType =
   | "polish"
+  | "selection_rewrite"
   | "title_digest"
   | "layout_html"
   | "generate_cover"
@@ -40,6 +41,57 @@ export interface ParagraphAnchor {
   index: number;
   hash: string;
   excerpt: string;
+}
+
+export interface SelectionAnchor {
+  from: number;
+  to: number;
+  selectedTextHash: string;
+  excerpt: string;
+}
+
+export interface AiPersonaRecord {
+  id: string;
+  name: string;
+  description: string;
+  systemPrompt: string;
+  headerSnippet: string;
+  footerSnippet: string;
+  isDefault: boolean;
+  builtin: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AiChatMessageRecord {
+  id: string;
+  draftId: string;
+  role: "user" | "assistant";
+  content: string;
+  providerName: string;
+  modelId: string;
+  personaId: string | null;
+  createdAt: string;
+}
+
+export type ComplianceIssueCategory =
+  | "ad_law"
+  | "wechat_policy"
+  | "ai_cliche"
+  | "structure"
+  | "logic_fact";
+
+export interface ComplianceIssue {
+  id: string;
+  source: "local_rule" | "ai_audit";
+  severity: "high" | "medium" | "info";
+  category: ComplianceIssueCategory;
+  matchedText: string;
+  message: string;
+  suggestion: string;
+  line: number;
+  column: number;
+  length: number;
 }
 
 export interface AiCandidateRecord {
@@ -54,6 +106,9 @@ export interface AiCandidateRecord {
   createdAt: string;
   // Text task payloads
   polishedMarkdown?: string;
+  rewrittenSelection?: string;
+  selectionAnchor?: SelectionAnchor;
+  personaId?: string;
   titles?: Array<{ text: string; length: number; withinLimit: boolean }>;
   digest?: { text: string; length: number; withinLimit: boolean };
   suggestedHtml?: string;

@@ -6,9 +6,16 @@ import {
   getEnvFallbackWechatCredentials,
   isIsolatedTestMode,
 } from "./env-isolation";
+import {
+  BUILTIN_AI_PERSONAS,
+  getBuiltinAiPersona,
+  isBuiltinPersonaId,
+} from "./ai-personas-builtin";
 import { maskSecret } from "./security";
 import { deleteSecret, getSecret, hasSecret, saveSecret } from "./secret-store";
 import type {
+  AiChatMessageRecord,
+  AiPersonaRecord,
   AiProviderPublic,
   AiProviderRecord,
   AssetRecord,
@@ -166,6 +173,32 @@ function initSchema(db: DatabaseSync): void {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS ai_personas (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      system_prompt TEXT NOT NULL DEFAULT '',
+      header_snippet TEXT NOT NULL DEFAULT '',
+      footer_snippet TEXT NOT NULL DEFAULT '',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ai_chat_messages (
+      id TEXT PRIMARY KEY,
+      draft_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      provider_name TEXT NOT NULL DEFAULT '',
+      model_id TEXT NOT NULL DEFAULT '',
+      persona_id TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_draft_created
+      ON ai_chat_messages (draft_id, created_at ASC);
   `);
 
   // Safe additive migration for existing SQLite files
@@ -1381,8 +1414,20 @@ export function updateDraftWithRevision(
 
 export function deleteDraft(id: string): boolean {
   const db = getDb();
-  const res = db.prepare(`DELETE FROM drafts WHERE id = ?`).run(id);
-  return Number(res.changes) > 0;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(`DELETE FROM ai_chat_messages WHERE draft_id = ?`).run(id);
+    const res = db.prepare(`DELETE FROM drafts WHERE id = ?`).run(id);
+    db.exec("COMMIT");
+    return Number(res.changes) > 0;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 // ============================================================
@@ -1677,4 +1722,274 @@ export function updatePublishOperation(
     operationId
   );
   return getPublishOperation(operationId)!;
+}
+
+// ============================================================
+// AI Writing Personas (AI Copilot 2.0)
+// ============================================================
+
+function mapPersonaRow(r: Record<string, unknown>): AiPersonaRecord {
+  return {
+    id: String(r.id),
+    name: String(r.name),
+    description: String(r.description ?? ""),
+    systemPrompt: String(r.system_prompt ?? ""),
+    headerSnippet: String(r.header_snippet ?? ""),
+    footerSnippet: String(r.footer_snippet ?? ""),
+    isDefault: Boolean(r.is_default),
+    builtin: false,
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+export function listAiPersonas(): AiPersonaRecord[] {
+  const db = getDb();
+  const rows = db
+    .prepare(`SELECT * FROM ai_personas ORDER BY is_default DESC, updated_at DESC`)
+    .all() as Array<Record<string, unknown>>;
+  const custom = rows.map(mapPersonaRow);
+  return [...custom, ...BUILTIN_AI_PERSONAS];
+}
+
+export function getAiPersona(id: string): AiPersonaRecord | null {
+  if (!id) return null;
+  const builtin = getBuiltinAiPersona(id);
+  if (builtin) return builtin;
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT * FROM ai_personas WHERE id = ?`)
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapPersonaRow(row) : null;
+}
+
+export function upsertAiPersona(input: {
+  id?: string;
+  name: string;
+  description?: string;
+  systemPrompt?: string;
+  headerSnippet?: string;
+  footerSnippet?: string;
+  isDefault?: boolean;
+}): AiPersonaRecord {
+  if (input.id && isBuiltinPersonaId(input.id)) {
+    throw new Error("内置人设为只读，不能直接修改；请复制为自定义人设后再编辑。");
+  }
+  const name = (input.name ?? "").trim();
+  if (!name) {
+    throw new Error("人设名称不能为空。");
+  }
+  if (name.length > 40) {
+    throw new Error("人设名称不能超过 40 字。");
+  }
+  const description = (input.description ?? "").trim();
+  const systemPrompt = (input.systemPrompt ?? "").trim();
+  const headerSnippet = input.headerSnippet ?? "";
+  const footerSnippet = input.footerSnippet ?? "";
+  if (systemPrompt.length > 2000) {
+    throw new Error("人设风格指令不能超过 2000 字。");
+  }
+  if (headerSnippet.length > 2000 || footerSnippet.length > 2000) {
+    throw new Error("固定文首或文末卡片内容不能超过 2000 字。");
+  }
+
+  const db = getDb();
+  const ts = nowIso();
+  const id = input.id && input.id.startsWith("persona_") ? input.id : newId("persona");
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const existing = db
+      .prepare(`SELECT id FROM ai_personas WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+
+    if (input.isDefault) {
+      db.prepare(`UPDATE ai_personas SET is_default = 0`).run();
+    }
+
+    if (existing) {
+      db.prepare(
+        `UPDATE ai_personas
+         SET name = ?, description = ?, system_prompt = ?, header_snippet = ?, footer_snippet = ?, is_default = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        name,
+        description,
+        systemPrompt,
+        headerSnippet,
+        footerSnippet,
+        input.isDefault ? 1 : 0,
+        ts,
+        id
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO ai_personas (id, name, description, system_prompt, header_snippet, footer_snippet, is_default, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        name,
+        description,
+        systemPrompt,
+        headerSnippet,
+        footerSnippet,
+        input.isDefault ? 1 : 0,
+        ts,
+        ts
+      );
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+
+  return getAiPersona(id)!;
+}
+
+export function deleteAiPersona(id: string): boolean {
+  if (isBuiltinPersonaId(id)) {
+    throw new Error("内置人设为只读，禁止删除。");
+  }
+  const db = getDb();
+  const res = db.prepare(`DELETE FROM ai_personas WHERE id = ?`).run(id);
+  return Number(res.changes) > 0;
+}
+
+// ============================================================
+// Draft-scoped Multi-turn AI Chat History (AI Copilot 2.0)
+// ============================================================
+
+function mapChatRow(r: Record<string, unknown>): AiChatMessageRecord {
+  return {
+    id: String(r.id),
+    draftId: String(r.draft_id),
+    role: r.role === "assistant" ? "assistant" : "user",
+    content: String(r.content ?? ""),
+    providerName: String(r.provider_name ?? ""),
+    modelId: String(r.model_id ?? ""),
+    personaId: r.persona_id ? String(r.persona_id) : null,
+    createdAt: String(r.created_at),
+  };
+}
+
+export function listAiChatMessages(draftId: string, limit = 100): AiChatMessageRecord[] {
+  const db = getDb();
+  const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+  const rows = db
+    .prepare(
+      `SELECT * FROM ai_chat_messages
+       WHERE draft_id = ?
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT ?`
+    )
+    .all(draftId, safeLimit) as Array<Record<string, unknown>>;
+  return rows.reverse().map(mapChatRow);
+}
+
+export function appendAiChatMessage(input: {
+  draftId: string;
+  role: "user" | "assistant";
+  content: string;
+  providerName?: string;
+  modelId?: string;
+  personaId?: string | null;
+}): AiChatMessageRecord {
+  const db = getDb();
+  const id = newId("chat");
+  const ts = nowIso();
+  db.prepare(
+    `INSERT INTO ai_chat_messages (id, draft_id, role, content, provider_name, model_id, persona_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    input.draftId,
+    input.role,
+    input.content,
+    input.providerName ?? "",
+    input.modelId ?? "",
+    input.personaId ?? null,
+    ts
+  );
+  const row = db
+    .prepare(`SELECT * FROM ai_chat_messages WHERE id = ?`)
+    .get(id) as Record<string, unknown>;
+  return mapChatRow(row);
+}
+
+export function appendAiChatTurn(
+  draftId: string,
+  userInput: { content: string; personaId?: string | null },
+  assistantInput: {
+    content: string;
+    providerName: string;
+    modelId: string;
+    personaId?: string | null;
+  }
+): { userMessage: AiChatMessageRecord; assistantMessage: AiChatMessageRecord } {
+  const db = getDb();
+  const userId = newId("chat");
+  const assistantId = newId("chat");
+  const now = Date.now();
+  const userTs = new Date(now).toISOString();
+  const assistantTs = new Date(now + 1).toISOString();
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const stmt = db.prepare(
+      `INSERT INTO ai_chat_messages (id, draft_id, role, content, provider_name, model_id, persona_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    stmt.run(
+      userId,
+      draftId,
+      "user",
+      userInput.content,
+      "",
+      "",
+      userInput.personaId ?? null,
+      userTs
+    );
+    stmt.run(
+      assistantId,
+      draftId,
+      "assistant",
+      assistantInput.content,
+      assistantInput.providerName,
+      assistantInput.modelId,
+      assistantInput.personaId ?? null,
+      assistantTs
+    );
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+
+  const uRow = db
+    .prepare(`SELECT * FROM ai_chat_messages WHERE id = ?`)
+    .get(userId) as Record<string, unknown>;
+  const aRow = db
+    .prepare(`SELECT * FROM ai_chat_messages WHERE id = ?`)
+    .get(assistantId) as Record<string, unknown>;
+  return {
+    userMessage: mapChatRow(uRow),
+    assistantMessage: mapChatRow(aRow),
+  };
+}
+
+export function clearAiChatMessages(draftId: string): number {
+  const db = getDb();
+  const res = db
+    .prepare(`DELETE FROM ai_chat_messages WHERE draft_id = ?`)
+    .run(draftId);
+  return Number(res.changes);
 }
