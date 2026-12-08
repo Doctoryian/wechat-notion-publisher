@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { DesktopControlsProvider } from "./components/desktop-controls";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -13,7 +14,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="zh-CN">
-      <body className="min-h-screen antialiased">{children}</body>
+      <body className="min-h-screen antialiased"><DesktopControlsProvider>{children}</DesktopControlsProvider></body>
     </html>
   );
 }

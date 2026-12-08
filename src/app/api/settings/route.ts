@@ -20,6 +20,7 @@ import {
   rotateLocalApiToken,
 } from "@/lib/local-api-auth";
 import { isDesktopCredentialsOnly } from "@/lib/env-isolation";
+import { isDesktopProduct } from "@/lib/desktop-mode";
 import { redactSecrets, validateLocalRequest } from "@/lib/security";
 import { getConfiguredAiModelRoles, normalizeAiTaskRole } from "@/lib/ai-presets";
 import { BUILTIN_THEMES } from "@/lib/themes-builtin";
@@ -27,6 +28,11 @@ import {
   clearWechatTokenCache,
   verifyWechatDraftReadAccess,
 } from "@/lib/wechat";
+
+const DESKTOP_PRODUCT_SETTINGS = new Set([
+  "upsert_wechat", "delete_wechat", "check_wechat_read",
+  "upsert_notion", "delete_notion", "upsert_ai_provider", "delete_ai_provider",
+]);
 
 /**
  * Strict full same-origin check (scheme + host + port) scoped ONLY to the A3
@@ -73,13 +79,15 @@ export async function GET(req: NextRequest) {
   if (err) return err;
   try {
     const customThemes = listCustomThemes();
+    const desktopProduct = isDesktopProduct();
     return NextResponse.json({
       desktopCredentialsOnly: isDesktopCredentialsOnly(),
+      desktopProduct,
       wechatAccounts: listWechatAccounts(),
       notionSources: listNotionSources(),
       aiProviders: listAiProviders(),
       customThemes,
-      hasLocalApiToken: hasLocalApiToken(),
+      hasLocalApiToken: !desktopProduct && hasLocalApiToken(),
       themes: [
         ...BUILTIN_THEMES.map((t) => ({
           id: t.id,
@@ -122,6 +130,9 @@ export async function POST(req: NextRequest) {
       if (action !== "delete_ai_provider" && (typeof body.apiKey !== "string" || !body.apiKey.trim())) {
         return NextResponse.json({ error: "请输入要加密保存的 AI API Key。" }, { status: 400 });
       }
+    }
+    if (isDesktopProduct() && !DESKTOP_PRODUCT_SETTINGS.has(action)) {
+      return NextResponse.json({ error: "本机桌面工作台不开放脚本授权或此设置操作。" }, { status: 403 });
     }
 
     if (action === "upsert_wechat") {

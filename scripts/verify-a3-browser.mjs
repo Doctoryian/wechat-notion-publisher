@@ -366,10 +366,10 @@ function startMockWechatServer() {
             return;
           }
           await sleep(950);
-          res.end(JSON.stringify({ access_token: "synthetic-a3-response-token-xxxxxxxx", expires_in: 7200 }));
+          res.end(JSON.stringify({ access_token: "SYNTH_SECRET_TOKEN_SHOULD_NOT_APPEAR", expires_in: 7200 }));
           return;
         }
-        res.end(JSON.stringify({ access_token: "synthetic-a3-response-token-xxxxxxxx", expires_in: 7200 }));
+        res.end(JSON.stringify({ access_token: "SYNTH_SECRET_TOKEN_SHOULD_NOT_APPEAR", expires_in: 7200 }));
         return;
       }
 
@@ -596,7 +596,7 @@ async function main() {
       "建稿权限未实测"
     );
     const pageTextAfterVerify = await cdp.evalJs(`document.body.innerText`);
-    assert.equal(pageTextAfterVerify.includes("synthetic-a3-response-token-xxxxxxxx"), false, "Must NEVER display access_token");
+    assert.equal(pageTextAfterVerify.includes("SYNTH_SECRET_TOKEN_SHOULD_NOT_APPEAR"), false, "Must NEVER display access_token");
     assert.equal(pageTextAfterVerify.includes("sec_v1_ok"), false, "Must NEVER display appSecret");
 
     await sleep(180);

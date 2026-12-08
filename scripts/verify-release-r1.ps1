@@ -1,11 +1,15 @@
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][ValidatePattern('^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$')][string]$BaselineRun)
+param(
+    [Parameter(Mandatory=$true)][ValidatePattern('^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$')][string]$BaselineRun,
+    [switch]$FormalUpdate
+)
 
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$false
 $repo=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 $out=Join-Path $repo 'out'
-$base=Join-Path $out 'release-r1'
+$suite=if($FormalUpdate){'r2'}else{'r1'}
+$base=Join-Path $out ('release-'+$suite)
 $baseline=Join-Path $out "desktop-build-work/$BaselineRun"
 $verified=Join-Path $out "desktop-builds/$BaselineRun"
 $desktop=Join-Path $repo 'desktop'
@@ -62,7 +66,7 @@ function Close-OwnedSandbox([int]$OwnerId,[string]$Config) {
 $guest=Join-Path $env:SystemRoot 'System32/WindowsSandbox.exe'
 if(!(Test-Path -LiteralPath $guest -PathType Leaf)){throw 'Windows Sandbox is unavailable.'}
 Confirm-NoSandbox
-Confirm-SystemDisk 1536MB
+Confirm-SystemDisk 5GB
 $receipt=Get-Content -LiteralPath (Join-Path $verified 'build.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 if((Get-Sha256 (Join-Path $verified $receipt.installer)) -ne $receipt.sha256 -or
    (Get-Content -LiteralPath (Join-Path $verified 'verification/sandbox/installed-native.result.txt') -Raw).Trim() -ne 'PASS'){
@@ -82,6 +86,7 @@ foreach($file in 'next.config.ts','package-lock.json','postcss.config.mjs','tsco
     Confirm-SameFile (Join-Path $repo $file) (Join-Path $baseline "web/$file")
 }
 $pins=Get-Content -LiteralPath (Join-Path $desktop 'runtime-inputs.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if($FormalUpdate -and $receipt.node -cne $pins.nodeVersion){throw 'Use an installed baseline with the current bundled runtime for R2.'}
 $runtimeInputs=Join-Path $out 'desktop-build-inputs'
 if((Get-Sha256 (Join-Path $runtimeInputs 'node/node.exe')) -ne $pins.nodeExeSha256 -or
    (Get-Sha256 (Join-Path $runtimeInputs "downloads/$($pins.electronArchive)")) -ne $pins.electronZipSha256){
@@ -101,9 +106,11 @@ $work=Join-Path $run 'guest'
 $shell=Join-Path $work 'shell'
 $reports=Join-Path $work 'results'
 $null=New-Item -ItemType Directory -Path $shell,$reports,(Join-Path $work 'tools') -Force
-foreach($name in 'main.cjs','installed-credentials-smoke.cjs','r1-installed-smoke.cjs','builder.config.cjs',
-                 'builder.r1.config.cjs','r1-guest.cjs','signed-update-r1.cjs','windows-signature.cjs',
-                 'runtime-inputs.json','package.json','package-lock.json'){
+$names=@('main.cjs','desktop-controls.cjs','preload.cjs','tray-icon.png','installed-credentials-smoke.cjs','r1-installed-smoke.cjs','builder.config.cjs',
+         'builder.r1.config.cjs','r1-guest.cjs','signed-update-r1.cjs','windows-signature.cjs',
+         'runtime-inputs.json','package.json','package-lock.json','update-artifact.cjs')
+if($FormalUpdate){$names+=@('builder.release.config.cjs','release-update.cjs')}
+foreach($name in $names){
     Copy-Item -LiteralPath (Join-Path $desktop $name) -Destination $shell
 }
 Copy-Item -LiteralPath (Join-Path $desktop 'r1-guest.cmd') -Destination $work
@@ -119,6 +126,7 @@ foreach($name in $pins.cacheDirectories){
 if(!(Test-Path -LiteralPath (Join-Path $work 'payload/workbench/server.js') -PathType Leaf)){throw 'Baseline payload missing.'}
 $config=Join-Path $run 'r1-offline.wsb'
 $escaped=[Security.SecurityElement]::Escape($work)
+$guestArgument=if($FormalUpdate){' R2'}else{''}
 $xml=@"
 <Configuration>
   <VGpu>Disable</VGpu><Networking>Disable</Networking><ClipboardRedirection>Disable</ClipboardRedirection>
@@ -126,20 +134,20 @@ $xml=@"
   <MappedFolders>
     <MappedFolder><HostFolder>$escaped</HostFolder><SandboxFolder>C:\R1Build</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>
   </MappedFolders>
-  <LogonCommand><Command>C:\Windows\System32\cmd.exe /d /c C:\R1Build\r1-guest.cmd</Command></LogonCommand>
+  <LogonCommand><Command>C:\Windows\System32\cmd.exe /d /c C:\R1Build\r1-guest.cmd$guestArgument</Command></LogonCommand>
 </Configuration>
 "@
 [IO.File]::WriteAllText($config,$xml,[Text.UTF8Encoding]::new($false))
 Confirm-NoSandbox
-Confirm-SystemDisk 1536MB
+Confirm-SystemDisk 5GB
 $proc=Start-Process -FilePath $guest -ArgumentList ('"'+$config+'"') -WindowStyle Hidden -PassThru
 [IO.File]::WriteAllText((Join-Path $run 'sandbox-owner.pid'),[string]$proc.Id)
-Write-Output "R1_RUN=$run"
-$until=[DateTime]::UtcNow.AddMinutes(13)
+Write-Output ($suite.ToUpperInvariant()+"_RUN=$run")
+$until=[DateTime]::UtcNow.AddMinutes(16)
 $done=Join-Path $reports 'exit.txt'
 try {
     while([DateTime]::UtcNow -lt $until -and !(Test-Path -LiteralPath $done)){
-        Confirm-SystemDisk 384MB
+        Confirm-SystemDisk 2GB
         Start-Sleep -Seconds 2
     }
     if(!(Test-Path -LiteralPath $done)){throw 'R1 Sandbox did not report before the deadline.'}
@@ -147,7 +155,8 @@ try {
         Get-Content -LiteralPath (Join-Path $reports 'runner.log') -Tail 16 -Encoding UTF8
         throw 'R1 did not pass. Inspect the generated Sandbox logs.'
     }
-    Get-Content -LiteralPath (Join-Path $reports 'r1-result.json') -Raw -Encoding UTF8
+    Get-Content -LiteralPath (Join-Path $reports ($suite+'-result.json')) -Raw -Encoding UTF8
 } finally {
     Close-OwnedSandbox $proc.Id $config
 }
+

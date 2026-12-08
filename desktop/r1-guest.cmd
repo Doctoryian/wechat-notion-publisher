@@ -14,5 +14,8 @@ if not errorlevel 1 exit /b 45
 >"%ev%\guest-platform.txt" echo nodeOnPath=false
 >>"%ev%\guest-platform.txt" echo defaultRoutes=0
 set "WX_R1_SANDBOX_OFFLINE=1"
-C:\R1Build\payload\node\node.exe C:\R1Build\shell\r1-guest.cjs >"%ev%\runner.log" 2>&1
+set "suite="
+if /I "%~1"=="R2" set "suite=--r2"
+C:\R1Build\payload\node\node.exe C:\R1Build\shell\r1-guest.cjs %suite% >"%ev%\runner.log" 2>&1
 >"%ev%\exit.txt" echo %errorlevel%
+

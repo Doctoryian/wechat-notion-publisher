@@ -13,7 +13,7 @@ process.env.APP_ISOLATED_TEST = "1";
 process.env.APP_DATA_DIR = tempDataDir;
 process.env.APP_ALLOWED_MOCK_ORIGINS = "";
 process.env.WECHAT_APPID = "wx_SHOULD_NEVER_LOAD";
-process.env.WECHAT_APPSECRET = "synthetic-unit-app-key-x";
+process.env.WECHAT_APPSECRET = "secret_SHOULD_NEVER_LOAD";
 
 import { POST as draftPost } from "../src/app/api/drafts/route";
 import { PATCH as draftIdPatch } from "../src/app/api/drafts/[id]/route";
@@ -1265,7 +1265,7 @@ describe("A3: 本机公众号只读检测、完整同源校验、原子换凭据
           id: acc.id,
           name: "锁表失败测试",
           appId: "wx_a3_atomic_locked",
-          appSecret: "synthetic-lock-rollback-app-key-x",
+          appSecret: "sec_atomic_orphan_must_be_cleaned",
         });
       });
     } finally {

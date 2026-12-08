@@ -1,15 +1,10 @@
 "use strict";
 
-const crypto = require("node:crypto");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
-const { Transform } = require("node:stream");
-const { pipeline } = require("node:stream/promises");
 const { verifyExecutable } = require("./windows-signature.cjs");
+const { maxInstallerSize, assertArtifactBytes, stageArtifact, runInstaller } = require("./update-artifact.cjs");
 
-const limit = 512 * 1024 * 1024;
 const digestPattern = /^[0-9a-f]{64}$/i;
 const r1Version = /^0\.1\.0-r1\.([1-9][0-9]{0,5})$/;
 
@@ -33,7 +28,7 @@ function pickCandidate(info, installed) {
   const target = typeof info?.version === "string" ? r1Version.exec(info.version) : null;
   if (!current || !target || info.schema !== 1 ||
       info.file !== ("WechatNotionWorkbenchR1Test-" + info.version + "-x64-Setup.exe") ||
-      !Number.isSafeInteger(info.size) || info.size <= 0 || info.size > limit ||
+      !Number.isSafeInteger(info.size) || info.size <= 0 || info.size > maxInstallerSize ||
       !digestPattern.test(info.sha256 ?? "")) {
     throw new Error("更新清单格式、文件或版本无效。");
   }
@@ -62,16 +57,6 @@ async function checkR1(policy, installed) {
   return pickCandidate(JSON.parse(Buffer.concat(data).toString("utf8")), installed);
 }
 
-async function assertArtifactBytes(file, candidate) {
-  const state = await fs.promises.lstat(file);
-  if (!state.isFile() || state.isSymbolicLink() || state.size !== candidate.size) {
-    throw new Error("安装包大小或文件类型不符。");
-  }
-  const hash = crypto.createHash("sha256");
-  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
-  if (hash.digest("hex") !== candidate.sha256) throw new Error("安装包完整性校验失败。");
-}
-
 async function assertVerifiedUpdate(file, candidate, policy) {
   await assertArtifactBytes(file, candidate);
   verifyExecutable(file, { signerSha256: policy.signerSha256,
@@ -79,30 +64,14 @@ async function assertVerifiedUpdate(file, candidate, policy) {
 }
 
 async function downloadR1(policy, candidate) {
-  const response = await getResponse(policy, "/signed/" + candidate.file, 180000);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wx-r1-download-"));
-  const file = path.join(dir, candidate.file);
-  let count = 0;
-  const bound = new Transform({
-    transform(bytes, _encoding, done) {
-      count += bytes.length;
-      if (count > candidate.size) done(new Error("更新安装包超过声明大小。"));
-      else done(null, bytes);
-    },
-  });
-  // Artifacts and rejected partials are confined to the disposable guest.
-  await pipeline(response.body, bound, fs.createWriteStream(file, { flags: "wx" }));
-  await assertVerifiedUpdate(file, candidate, policy);
-  return Object.freeze({ file, candidate });
+  return stageArtifact(candidate, async () => (await getResponse(policy, "/signed/" + candidate.file, 180000)).body,
+    (file) => assertVerifiedUpdate(file, candidate, policy));
 }
 
 async function launchR1(update, policy) {
   await assertVerifiedUpdate(update.file, update.candidate, policy);
-  await new Promise((resolve, reject) => {
-    const installer = spawn(update.file, ["/S", "--updated"], { detached: true, stdio: "ignore", windowsHide: true });
-    installer.once("error", reject);
-    installer.once("spawn", () => { installer.unref(); resolve(); });
-  });
+  await runInstaller(update.file);
 }
 
 module.exports = { readR1Policy, pickCandidate, assertArtifactBytes, checkR1, downloadR1, launchR1 };
+

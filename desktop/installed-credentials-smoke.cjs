@@ -22,7 +22,7 @@ function execute(executable, args, env) {
 }
 
 function dbProbe(ctx, code, args = [], write = false) {
-  const db = path.join(ctx.smokeRoot, "data", "app.db");
+  const db = path.join(ctx.dataDir, "app.db");
   if (!fs.existsSync(db)) throw new Error("fixture DB is missing");
   const script = "const {DatabaseSync}=require('node:sqlite');" +
     "const db=new DatabaseSync(process.argv[1],{readOnly:" + !write + "});" +
@@ -31,7 +31,7 @@ function dbProbe(ctx, code, args = [], write = false) {
 }
 
 function readVault(ctx) {
-  const raw = fs.readFileSync(path.join(ctx.smokeRoot, "data", "secrets.vault.json"), "utf8");
+  const raw = fs.readFileSync(path.join(ctx.dataDir, "secrets.vault.json"), "utf8");
   const parsed = JSON.parse(raw);
   assert.equal(parsed.protection, "windows-dpapi", "expected Windows DPAPI, not a test vault");
   return { raw, entries: parsed.entries };
@@ -61,7 +61,7 @@ function verifyKeyDigest(ctx, providerId, expectedHash) {
 
 function assertNoFixtureInFiles(ctx, keys) {
   for (const name of ["app.db", "app.db-wal", "app.db-shm", "secrets.vault.json"]) {
-    const file = path.join(ctx.smokeRoot, "data", name);
+    const file = path.join(ctx.dataDir, name);
     if (!fs.existsSync(file)) continue;
     const bytes = fs.readFileSync(file);
     for (const key of keys) {
@@ -165,3 +165,4 @@ async function reopened(ctx) {
 }
 
 module.exports = { first, reopened };
+

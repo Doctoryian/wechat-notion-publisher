@@ -1,5 +1,6 @@
-import { NextRequest, NextResponse } from "next/server";
+import { type NextRequest, NextResponse } from "next/server";
 import { getPublishOperation, getWechatAccountCredentials } from "@/lib/db";
+import { isDesktopProduct } from "@/lib/desktop-mode";
 import { getReconciliationWechatCredentials } from "@/lib/publisher";
 import { redactSecrets, validateLocalRequest } from "@/lib/security";
 import { listWechatDrafts } from "@/lib/wechat";
@@ -9,7 +10,8 @@ import { listWechatDrafts } from "@/lib/wechat";
  * Never edits, updates, or deletes online drafts (Section 5.1 & R07).
  */
 export async function GET(req: NextRequest) {
-  const err = validateLocalRequest(req, false);
+  // A desktop provider read must be issued by the UI, not by embedded markup.
+  const err = validateLocalRequest(req, isDesktopProduct());
   if (err) return err;
 
   const accountId = req.nextUrl.searchParams.get("accountId") ?? "";

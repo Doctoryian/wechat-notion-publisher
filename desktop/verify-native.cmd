@@ -77,3 +77,4 @@ exit /b 1
 :leak
 >"%ev%\installed-native.result.txt" echo FAIL: synthetic Key marker in captured logs
 exit /b 1
+

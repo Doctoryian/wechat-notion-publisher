@@ -1,4 +1,5 @@
-import { NextRequest, NextResponse } from "next/server";
+import { type NextRequest, NextResponse } from "next/server";
+import { isDesktopProduct } from "@/lib/desktop-mode";
 import { isDesktopCredentialsOnly, isIsolatedTestMode } from "@/lib/env-isolation";
 import { getOrCreateCsrfToken, validateLocalRequest } from "@/lib/security";
 
@@ -9,5 +10,6 @@ export async function GET(req: NextRequest) {
     csrfToken: getOrCreateCsrfToken(),
     isolatedTestMode: isIsolatedTestMode(),
     desktopCredentialsOnly: isDesktopCredentialsOnly(),
+    desktopProduct: isDesktopProduct(),
   });
 }

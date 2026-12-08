@@ -1,0 +1,184 @@
+"use strict";
+
+const { createPublicKey, verify: verifyManifestSignature } = require("node:crypto");
+const { TextDecoder } = require("node:util");
+const { verifyExecutable: nativeVerify } = require("./windows-signature.cjs");
+const { maxInstallerSize, assertArtifactBytes, stageArtifact, removeStagedArtifact,
+  runInstaller: nativeInstaller } = require("./update-artifact.cjs");
+
+const releaseProduct = Object.freeze({
+  appId: "com.wechatnotion.workbench",
+  packageName: "wechat-notion-workbench",
+  productName: "Wechat Notion Workbench",
+  executableName: "WechatNotionWorkbench",
+  dataDirectory: "WechatNotionWorkbench",
+});
+const manifestFile = "workbench-update.json";
+const github = "https://github.com";
+const assetOrigins = new Set(["https://release-assets.githubusercontent.com", "https://objects.githubusercontent.com"]);
+const redirects = new Set([301, 302, 303, 307, 308]);
+const manifestLimit = 8192;
+
+const isHex = (value, length) => typeof value === "string" && value.length === length && !/[^a-f0-9]/i.test(value);
+const hasKeys = (value, keys) => value && typeof value === "object" && !Array.isArray(value) &&
+  Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+const fileName = (version) => releaseProduct.executableName + "-" + version + "-x64-Setup.exe";
+
+function releaseVersion(value) {
+  if (typeof value !== "string" || value.length > 17 || value.trim() !== value ||
+      !/^(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})$/.test(value)) return null;
+  const parts = value.split(".").map(Number);
+  return parts.every((part) => part <= 65535) ? parts : null;
+}
+
+function readBase64(value) {
+  if (typeof value !== "string" || !value) return null;
+  const bytes = Buffer.from(value, "base64");
+  return bytes.toString("base64") === value ? bytes : null;
+}
+
+function readReleasePolicy(profile, username) {
+  const sandbox = profile?.kind === "windows-sandbox";
+  if (profile?.schema === 1 && profile.kind === "disabled" && hasKeys(profile, ["schema", "kind"])) return null;
+  if (sandbox && (process.platform !== "win32" || username !== "WDAGUtilityAccount")) {
+    throw new Error("本机升级测试包只允许在 Windows 沙盒内运行。");
+  }
+  const fields = ["schema", "kind", "repository", "manifestPublicKey"];
+  if (sandbox) fields.push("port");
+  if (!hasKeys(profile, fields) || profile.schema !== 1 || (!sandbox && profile.kind !== "github") ||
+      typeof profile.repository !== "string" || profile.repository.trim() !== profile.repository ||
+      !/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9][a-z0-9_.-]{0,99}$/.test(profile.repository) ||
+      (sandbox && (!Number.isInteger(profile.port) || profile.port < 1024 || profile.port > 65535))) {
+    throw new Error("桌面发行配置无效。");
+  }
+  let publicKey;
+  try {
+    const key = readBase64(profile.manifestPublicKey);
+    if (key?.length !== 44) throw new Error("Invalid Ed25519 SPKI length");
+    publicKey = createPublicKey({ key, type: "spki", format: "der" });
+    if (publicKey.asymmetricKeyType !== "ed25519") throw new Error("Expected an Ed25519 public key");
+  } catch (error) {
+    throw new Error("发行配置的更新清单公钥无效。", { cause: error });
+  }
+  return Object.freeze({
+    sandbox, repository: profile.repository, publicKey,
+    origin: sandbox ? "http://127.0.0.1:" + profile.port : github,
+  });
+}
+
+function parseJson(bytes) {
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch (error) {
+    throw new Error("更新清单不是有效的 UTF-8 JSON。", { cause: error });
+  }
+}
+
+function selectCandidate(policy, envelope, installed) {
+  if (!hasKeys(envelope, ["payload", "signature"])) throw new Error("更新清单必须带签名。");
+  const payload = readBase64(envelope.payload);
+  const signature = readBase64(envelope.signature);
+  if (!payload || signature?.length !== 64 || !verifyManifestSignature(null, payload, policy.publicKey, signature)) {
+    throw new Error("更新清单签名未通过。");
+  }
+  const info = parseJson(payload);
+  const version = releaseVersion(info?.version);
+  if (!hasKeys(info, ["schema", "repository", "product", "version", "file", "size", "sha256", "signerSha256", "sourceCommit"]) ||
+      info.schema !== 1 || info.repository !== policy.repository || info.product !== releaseProduct.packageName ||
+      !version || info.file !== fileName(info.version) || !Number.isSafeInteger(info.size) ||
+      info.size < 1 || info.size > maxInstallerSize || !isHex(info.sha256, 64) ||
+      !isHex(info.signerSha256, 64) || !isHex(info.sourceCommit, 40)) {
+    throw new Error("更新清单的仓库、产品、版本、大小或摘要不符。");
+  }
+  const difference = version.map((part, index) => part - installed[index]).find((part) => part !== 0);
+  if (!difference || difference < 0) return null;
+  return Object.freeze({ ...info, sha256: info.sha256.toLowerCase(), signerSha256: info.signerSha256.toLowerCase() });
+}
+
+function nextAssetUrl(current, location, policy, manifest) {
+  if (!location || policy.sandbox || current.origin !== github) return null;
+  const next = new URL(location, current);
+  if (next.protocol !== "https:" || next.username || next.password || next.hash) return null;
+  if (assetOrigins.has(next.origin)) return next;
+  if (next.origin !== github || next.search || !manifest) return null;
+  const downloads = "/" + policy.repository + "/releases/download/v";
+  const latest = "/" + policy.repository + "/releases/latest/download/" + manifestFile;
+  if (current.pathname !== latest || !next.pathname.startsWith(downloads)) return null;
+  const [version, name, extra] = next.pathname.slice(downloads.length).split("/");
+  return releaseVersion(version) && name === manifestFile && extra === undefined ? next : null;
+}
+
+async function getAsset(policy, route, timeout, request, manifest = false) {
+  const signal = AbortSignal.timeout(timeout);
+  let url = new URL(route, policy.origin);
+  for (let hop = 0; hop <= 2; hop++) {
+    const response = await request(url.href, { credentials: "omit", redirect: "manual", signal, cache: "no-store" });
+    if (response.status === 200 && response.body) return response.body;
+    if (response.body) await response.body.cancel();
+    if (!redirects.has(response.status)) throw new Error("发行仓下载不可用；当前版本保持不变。");
+    try {
+      const next = nextAssetUrl(url, response.headers.get("location"), policy, manifest);
+      if (next && hop < 2) {
+        url = next;
+        continue;
+      }
+    } catch (error) {
+      throw new Error("更新下载重定向无效。", { cause: error });
+    }
+    throw new Error("更新下载重定向超出允许的发行仓或资源源站。");
+  }
+  throw new Error("更新下载重定向次数超限。");
+}
+
+function createReleaseUpdater(profile, username, {
+  request = fetch, verifyExecutable = nativeVerify, runInstaller = nativeInstaller,
+} = {}) {
+  const policy = readReleasePolicy(profile, username);
+  if (!policy) return null;
+  const releases = "/" + policy.repository + "/releases/";
+  const candidates = new WeakSet();
+  const stagedUpdates = new WeakSet();
+  async function verify(file, candidate) {
+    await assertArtifactBytes(file, candidate);
+    await verifyExecutable(file, {
+      signerSha256: candidate.signerSha256, productName: releaseProduct.productName,
+      productVersion: candidate.version, requireTimestamp: !policy.sandbox,
+    });
+  }
+  return Object.freeze({
+    sandbox: policy.sandbox,
+    origin: policy.origin,
+    async check(installedVersion) {
+      const installed = releaseVersion(installedVersion);
+      if (!installed) throw new Error("当前版本不在正式更新版本范围。");
+      const body = await getAsset(policy, releases + "latest/download/" + manifestFile, 8000, request, true);
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of body) {
+        size += chunk.length;
+        if (size > manifestLimit) throw new Error("更新清单超过大小限制。");
+        chunks.push(chunk);
+      }
+      const candidate = selectCandidate(policy, parseJson(Buffer.concat(chunks)), installed);
+      if (candidate) candidates.add(candidate);
+      return candidate;
+    },
+    async download(candidate) {
+      if (!candidates.has(candidate)) throw new Error("安装包需要已验签的更新清单。");
+      const route = releases + "download/v" + candidate.version + "/" + candidate.file;
+      const staged = await stageArtifact(candidate, () => getAsset(policy, route, 180000, request), verify);
+      stagedUpdates.add(staged);
+      return staged;
+    },
+    async launch(staged) {
+      if (!stagedUpdates.has(staged)) throw new Error("安装包未通过下载验签。");
+      await verify(staged.file, staged.candidate);
+      await runInstaller(staged.file);
+    },
+    async discard(staged) {
+      if (stagedUpdates.delete(staged)) await removeStagedArtifact(staged.file);
+    },
+  });
+}
+
+module.exports = { releaseProduct, manifestFile, fileName, releaseVersion, readReleasePolicy, createReleaseUpdater };

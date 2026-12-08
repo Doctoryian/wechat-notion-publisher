@@ -1,5 +1,8 @@
 import path from "node:path";
 import fs from "node:fs";
+import { isDesktopCredentialsOnly, isDesktopProduct } from "./desktop-mode";
+
+export { isDesktopCredentialsOnly } from "./desktop-mode";
 
 export class IsolatedNetworkBlockedError extends Error {
   readonly url: string;
@@ -11,10 +14,6 @@ export class IsolatedNetworkBlockedError extends Error {
     this.name = "IsolatedNetworkBlockedError";
     this.url = url;
   }
-}
-
-export function isDesktopCredentialsOnly(): boolean {
-  return process.env.APP_DESKTOP_CREDENTIALS_ONLY === "1";
 }
 
 export function isIsolatedTestMode(): boolean {
@@ -43,25 +42,23 @@ export function getIsolatedMockBaseUrl(
 
 /**
  * Resolves the data directory.
- * In isolated test or desktop credential mode:
+ * In isolated tests or either desktop mode:
  * - APP_DATA_DIR MUST be explicitly set.
  * - It MUST NOT point inside the project's default `data/` directory.
  */
 export function getDataDir(): string {
   const defaultWorkspaceData = path.resolve(process.cwd(), "data");
   const isolated = isIsolatedTestMode();
-  if (isolated || isDesktopCredentialsOnly()) {
+  if (isolated || isDesktopCredentialsOnly() || isDesktopProduct()) {
     const configured = process.env.APP_DATA_DIR?.trim();
     if (!configured) {
       throw new Error(isolated
         ? "[ISOLATION] APP_ISOLATED_TEST=1 requires explicit APP_DATA_DIR."
-        : "桌面凭据模式需要独立的 APP_DATA_DIR。");
+        : "桌面模式需要独立的 APP_DATA_DIR。");
     }
     const resolved = path.resolve(configured);
-    if (
-      resolved === defaultWorkspaceData ||
-      resolved.startsWith(defaultWorkspaceData + path.sep)
-    ) {
+    const relative = path.relative(defaultWorkspaceData, resolved);
+    if (!relative || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep))) {
       throw new Error(
         "[ISOLATION] APP_DATA_DIR must not point to the real workspace data directory."
       );
@@ -82,13 +79,13 @@ export function getAssetsDir(): string {
 }
 
 /**
- * In isolated test mode, NEVER read real workspace .env credentials.
+ * Desktop builds and isolated tests never import ambient WeChat credentials.
  */
 export function getEnvFallbackWechatCredentials(): {
   appId: string;
   appSecret: string;
 } | null {
-  if (isIsolatedTestMode() || isDesktopCredentialsOnly()) {
+  if (isIsolatedTestMode() || isDesktopCredentialsOnly() || isDesktopProduct()) {
     return null;
   }
   const appId = process.env.WECHAT_APPID?.trim();

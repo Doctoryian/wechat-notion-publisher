@@ -23,6 +23,7 @@ export default function DraftsLibraryPage() {
   const [notionSources, setNotionSources] = useState<NotionSourcePublic[]>([]);
   const [selectedNotionId, setSelectedNotionId] = useState("");
   const [drafts, setDrafts] = useState<LocalDraft[]>([]);
+  const [desktopProduct, setDesktopProduct] = useState(false);
 
   const [bootstrapLoading, setBootstrapLoading] = useState(true);
   const [bootstrapError, setBootstrapError] = useState("");
@@ -76,11 +77,13 @@ export default function DraftsLibraryPage() {
       apiJson<{
         wechatAccounts: WechatAccountPublic[];
         notionSources: NotionSourcePublic[];
+        desktopProduct?: boolean;
       }>("/api/settings").catch(() => null),
       apiJson<{ drafts: LocalDraft[] }>("/api/drafts").catch(() => null),
     ]);
 
     if (settingsRes?.ok) {
+      setDesktopProduct(settingsRes.data.desktopProduct === true);
       setAccounts(settingsRes.data.wechatAccounts);
       setNotionSources(settingsRes.data.notionSources);
       if (settingsRes.data.wechatAccounts.length > 0) {
@@ -262,10 +265,10 @@ export default function DraftsLibraryPage() {
   );
 
   useEffect(() => {
-    if (leftTab === "wechat" && selectedAccountId && !onlineLoaded && !onlineLoading) {
+    if (!desktopProduct && leftTab === "wechat" && selectedAccountId && !onlineLoaded && !onlineLoading) {
       void loadOnlineWechatDrafts(0, selectedAccountId);
     }
-  }, [leftTab, selectedAccountId, onlineLoaded, onlineLoading, loadOnlineWechatDrafts]);
+  }, [desktopProduct, leftTab, selectedAccountId, onlineLoaded, onlineLoading, loadOnlineWechatDrafts]);
 
   function changeAccount(accountId: string) {
     if (accountId === selectedAccountId) return;
@@ -277,7 +280,7 @@ export default function DraftsLibraryPage() {
     setOnlineError("");
     setOnlineLoading(false);
     setOnlineLoaded(false);
-    if (leftTab === "wechat") void loadOnlineWechatDrafts(0, accountId);
+    if (!desktopProduct && leftTab === "wechat") void loadOnlineWechatDrafts(0, accountId);
   }
 
   const query = draftQuery.trim().toLocaleLowerCase();

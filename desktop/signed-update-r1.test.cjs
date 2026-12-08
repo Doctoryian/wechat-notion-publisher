@@ -73,3 +73,4 @@ test("cached installer bytes must still match declared length and SHA256 before 
   await assert.rejects(assertArtifactBytes(file, { ...good, size: 100 }), /大小/);
   await assert.rejects(assertArtifactBytes(file, { ...good, sha256: manifest.sha256 }), /校验/);
 });
+

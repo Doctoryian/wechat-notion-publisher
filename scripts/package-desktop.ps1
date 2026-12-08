@@ -1,5 +1,9 @@
 [CmdletBinding()]
-param([string]$InputsDirectory)
+param(
+    [string]$InputsDirectory,
+    [ValidatePattern('\A(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\z')]
+    [string]$CandidateVersion
+)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -14,6 +18,12 @@ if (-not $InputsDirectory) { $InputsDirectory = Join-Path $out 'desktop-build-in
 $inputs = (Resolve-Path -LiteralPath $InputsDirectory).ProviderPath
 $pins = Get-Content -LiteralPath (Join-Path $desktop 'runtime-inputs.json') -Raw | ConvertFrom-Json
 $package = Get-Content -LiteralPath (Join-Path $desktop 'package.json') -Raw | ConvertFrom-Json
+if ($package.PSObject.Properties['workbenchRelease'] -or $package.PSObject.Properties['workbenchRuntime']) {
+    throw 'Set the desktop runtime mode only in isolated packaging; never enable an update channel here.'
+}
+if ($CandidateVersion -and @($CandidateVersion.Split('.') | Where-Object { [int]$_ -gt 65535 }).Count) {
+    throw 'Candidate version components must fit the Windows version resource.'
+}
 
 function Get-ArtifactSha256([string]$File) {
     $stream = [IO.File]::OpenRead($File)
@@ -29,8 +39,12 @@ function Confirm-InputHash([string]$File, [string]$Expected) {
     }
 }
 
-function New-WorkDirectory([string]$Directory) {
-    if (-not (Test-Path -LiteralPath $Directory)) { $null = New-Item -ItemType Directory -Path $Directory }
+function New-WorkDirectory {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory=$true)][string]$Directory)
+    if (-not (Test-Path -LiteralPath $Directory) -and $PSCmdlet.ShouldProcess($Directory, 'Create isolated directory')) {
+        $null = New-Item -ItemType Directory -Path $Directory
+    }
     $entry = Get-Item -LiteralPath $Directory -Force
     if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Expected a regular directory: $Directory"
@@ -44,13 +58,13 @@ function Copy-PackagingTree([string]$From, [string]$To) {
 }
 
 function Invoke-PackagingStep([string]$Name, [string]$Program, [string[]]$Arguments) {
-    Write-Host ">> $Name"
+    Write-Information ">> $Name" -InformationAction Continue
     # Windows PowerShell can wrap native stderr as ErrorRecord; the exit code is authoritative.
     $ErrorActionPreference = 'Continue'
     & $Program @Arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $logs "$Name.log")
     $code = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
-    Write-Host "$Name exit=$code"
+    Write-Information "$Name exit=$code" -InformationAction Continue
     if ($code -ne 0) { throw "$Name failed with exit $code. See $logs" }
 }
 
@@ -116,8 +130,26 @@ if (Test-Path -LiteralPath (Join-Path $repo 'next-env.d.ts') -PathType Leaf) {
 } else {
     Set-Content -LiteralPath $nextTypes -Encoding Ascii -Value @('/// <reference types="next" />', '/// <reference types="next/image-types/global" />')
 }
-foreach ($name in 'main.cjs', 'installed-credentials-smoke.cjs', 'builder.config.cjs', 'build-network-guard.cjs', 'runtime-inputs.json', 'package.json', 'package-lock.json') {
+foreach ($name in 'main.cjs', 'desktop-controls.cjs', 'preload.cjs', 'tray-icon.png', 'installed-credentials-smoke.cjs',
+         'builder.config.cjs', 'build-network-guard.cjs', 'runtime-inputs.json', 'package.json', 'package-lock.json') {
     Copy-Item -LiteralPath (Join-Path $desktop $name) -Destination $shell
+}
+$builder = 'builder.config.cjs'
+$buildProfile = 'preview'
+$runtimeMode = 'preview'
+if ($CandidateVersion) {
+    $builder = 'builder.release.config.cjs'
+    $buildProfile = 'release-candidate'
+    $runtimeMode = 'product'
+    foreach ($name in $builder, 'release-update.cjs', 'update-artifact.cjs', 'windows-signature.cjs') {
+        Copy-Item -LiteralPath (Join-Path $desktop $name) -Destination $shell
+    }
+    # Only the isolated staging package is given the stable identity; the live feed is not configurable here.
+    $package.name = 'wechat-notion-workbench'
+    $package.version = $CandidateVersion
+    $package | Add-Member -NotePropertyName workbenchRuntime -NotePropertyValue $runtimeMode
+    $package | Add-Member -NotePropertyName workbenchRelease -NotePropertyValue @{schema=1;kind='disabled'}
+    [IO.File]::WriteAllText((Join-Path $shell 'package.json'), ($package | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
 }
 Copy-PackagingTree (Join-Path $desktop 'node_modules') (Join-Path $shell 'node_modules')
 foreach ($name in $pins.cacheDirectories) { Copy-PackagingTree (Join-Path $cacheInput $name) (Join-Path $cache $name) }
@@ -187,7 +219,7 @@ try {
     try {
         $eslint = Join-Path $web 'node_modules/eslint/bin/eslint.js'
         Invoke-PackagingStep 'shell-lint' $node @($eslint, '--no-config-lookup', '--rule', 'no-unused-vars:error', '--rule', 'no-unreachable:error', '--max-warnings=0', '*.cjs')
-        Invoke-PackagingStep 'pack' $node @('node_modules/electron-builder/cli.js', '--config', 'builder.config.cjs', '--win', 'nsis', '--x64', '--publish', 'never')
+        Invoke-PackagingStep 'pack' $node @('node_modules/electron-builder/cli.js', '--config', $builder, '--win', 'nsis', '--x64', '--publish', 'never')
     } finally { Pop-Location }
 } finally {
     foreach ($key in [Environment]::GetEnvironmentVariables('Process').Keys) {
@@ -215,7 +247,11 @@ Set-Content -LiteralPath (Join-Path $release 'SHA256.txt') -Encoding Ascii -Valu
     sha256 = $sha
     node = $pins.nodeVersion
     electron = $pins.electronVersion
+    profile = $buildProfile
+    runtimeMode = $runtimeMode
+    releaseUpdateEnabled = $false
     signed = $false
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $release 'build.json') -Encoding UTF8
-Write-Host "INSTALLER=$copied"
-Write-Host "STAGING=$work"
+Write-Information "INSTALLER=$copied" -InformationAction Continue
+Write-Information "STAGING=$work" -InformationAction Continue
+

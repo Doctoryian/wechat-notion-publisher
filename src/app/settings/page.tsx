@@ -19,6 +19,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { StudioShellHeader } from "../components/studio-shell";
+import { DesktopSettings } from "../components/desktop-controls";
 import { EmptyState, StudioDialog, StudioField } from "../workbench-ui";
 import {
   AI_MODEL_GROUPS,
@@ -71,6 +72,7 @@ interface SettingsPayload {
   customThemes?: CustomThemeRecord[];
   hasLocalApiToken?: boolean;
   desktopCredentialsOnly?: boolean;
+  desktopProduct?: boolean;
 }
 
 type DeleteAction = "delete_wechat" | "delete_notion" | "delete_ai_provider" | "delete_custom_theme";
@@ -160,6 +162,7 @@ export default function SettingsPage() {
   const { wechatAccounts, notionSources, aiProviders, customThemes = [], hasLocalApiToken = false } = data ?? emptySettings;
   const formDisabled = saving || loading || !data;
   const desktopCredentialsOnly = data?.desktopCredentialsOnly === true;
+  const desktopProduct = data?.desktopProduct === true;
 
   const bumpCheckEpoch = useCallback((accountId: string) => {
     const next = (checkEpochRef.current[accountId] ?? 0) + 1;
@@ -611,6 +614,7 @@ export default function SettingsPage() {
           </div>
           <span className="studio-badge"><ShieldCheck size={14} aria-hidden="true" /> 密钥写入本机 · 不在列表中回显</span>
         </header>
+        <DesktopSettings />
         <div className="space-y-2 mb-4">
           <p className="studio-note"><ShieldCheck size={16} aria-hidden="true" />
             {desktopCredentialsOnly
@@ -1363,7 +1367,7 @@ export default function SettingsPage() {
           </form>
         </details>
 
-        <details className="settings-card settings-advanced">
+        {!desktopProduct && <details className="settings-card settings-advanced">
           <summary>
             <span className="settings-card-icon"><Terminal size={20} aria-hidden="true" /></span>
             <div className="flex-1">
@@ -1436,7 +1440,7 @@ export default function SettingsPage() {
               )}
             </div>
           </div>
-        </details>
+        </details>}
         </>}
       </main>
 

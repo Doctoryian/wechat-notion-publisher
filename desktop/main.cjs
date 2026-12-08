@@ -1,6 +1,6 @@
 "use strict";
 
-const { app, BrowserWindow, dialog, Menu, session } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session, shell, Tray } = require("electron");
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
@@ -9,16 +9,25 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
+const { createDesktopPreferences, createDesktopUpdater, isManagedDesktopRequest, readDesktopRuntime } = require("./desktop-controls.cjs");
 
+const desktopDirectory = path.dirname(module.filename);
 const loopback = "127.0.0.1";
 const sessionHeader = "x-workbench-preview-session";
-const title = "公众号写作工作台 · 本机凭据预览（离线）";
+const packageInfo = require("./package.json");
+const productRuntime = readDesktopRuntime(packageInfo) === "product";
+const releaseProfile = packageInfo.workbenchRelease;
+const release = releaseProfile === undefined ? null : require("./release-update.cjs");
+const releaseUpdater = release?.createReleaseUpdater(releaseProfile, os.userInfo().username);
+const sandboxRelease = releaseUpdater?.sandbox === true;
+const title = release ? "公众号写作工作台 · 本机版" : "公众号写作工作台 · 本机凭据预览（离线）";
 const smokePrefix = "--poc-smoke-result=";
-const smokeArg = process.argv.find((arg) => arg.startsWith(smokePrefix));
+const smokeArg = (!release || sandboxRelease) ? process.argv.find((arg) => arg.startsWith(smokePrefix)) : undefined;
 const smokeResult = smokeArg ? path.resolve(smokeArg.slice(smokePrefix.length)) : null;
 const smokeRun = process.argv.find((arg) => arg.startsWith("--poc-smoke-run="))?.slice("--poc-smoke-run=".length);
 const smokeReopen = process.argv.includes("--poc-smoke-reopen");
 const evidence = { checked: [], version: app.getVersion(), status: "not-completed" };
+const testChoices = sandboxRelease && smokeResult ? { close: 2, install: false, confirmations: 0 } : null;
 
 let window;
 let server;
@@ -28,15 +37,19 @@ let runningError;
 let handledQuit = false;
 let stopping = false;
 let externalBlocked = 0;
-let r1Policy;
-let r1Update;
-let pendingTestInstall;
+let activeUpdate = releaseUpdater;
+let pendingInstall;
 let updateBlocked = 0;
-let checkingUpdate = false;
+let preferences;
+let desktopUpdater;
+let tray;
+let trayNoticeVersion;
+let explicitExit = false;
+let rememberQuit = false;
 
 app.commandLine.appendSwitch("disable-background-networking");
 app.commandLine.appendSwitch("disable-component-update");
-app.setAppUserModelId("local.evidence.wechatnotion.credentials");
+app.setAppUserModelId(release?.releaseProduct.appId ?? "local.evidence.wechatnotion.credentials");
 
 function isolatedSmokeRoot() {
   if (!smokeResult) return null;
@@ -80,7 +93,7 @@ function childEnv(dataDir, token, serverPort) {
     PORT: String(serverPort),
     NEXT_TELEMETRY_DISABLED: "1",
     APP_DATA_DIR: dataDir,
-    APP_DESKTOP_CREDENTIALS_ONLY: "1",
+    ...(productRuntime ? { APP_DESKTOP_PRODUCT: "1" } : { APP_DESKTOP_CREDENTIALS_ONLY: "1" }),
     APP_PREVIEW_SESSION: token,
   };
 }
@@ -110,50 +123,193 @@ async function rendererJson(endpoint, method = "GET", data) {
   }).toString() + ")(" + [endpoint, method, data].map((value) => JSON.stringify(value) ?? "undefined").join(",") + ")");
 }
 
-function queueTestInstall(candidate) {
-  if (!r1Policy || stopping || pendingTestInstall || !window || window.isDestroyed()) {
-    throw new Error("当前不能安装测试更新。");
+function queueInstall(staged) {
+  if (!activeUpdate || stopping || pendingInstall || !window || window.isDestroyed()) {
+    throw new Error("当前不能安装更新。");
   }
-  pendingTestInstall = candidate;
+  pendingInstall = staged;
   window.close();
 }
 
-async function checkForTestUpdate() {
-  if (!r1Policy || checkingUpdate || pendingTestInstall || !window || window.isDestroyed()) return;
-  checkingUpdate = true;
+async function discardUpdate(staged) {
+  if (!staged || !activeUpdate?.discard) return;
   try {
-    const candidate = await r1Update.checkR1(r1Policy, app.getVersion());
-    if (!candidate) {
-      await dialog.showMessageBox(window, { message: "当前已是本机最新测试版。" });
-      return;
-    }
-    const downloaded = await r1Update.downloadR1(r1Policy, candidate);
-    if (window.isDestroyed()) return;
-    const answer = await dialog.showMessageBox(window, {
-      type: "info", title: "本机测试更新", message: "新版安装包已验证。",
-      detail: "只有保存草稿后才能安装。未保存内容不会被强制关闭。",
-      buttons: ["继续写作", "确认安装"], defaultId: 0, cancelId: 0,
-    });
-    if (answer.response === 1) queueTestInstall(downloaded);
-  } catch {
-    if (!window.isDestroyed()) await dialog.showMessageBox(window, {
-      type: "error", message: "未能验证或安装本机测试更新。",
-      detail: "现有版本保持不变，可继续写作。",
-    });
-  } finally {
-    checkingUpdate = false;
+    await activeUpdate.discard(staged);
+  } catch (error) {
+    console.error("无法清理本次更新下载：" + (error.code ?? "cleanup_failed"));
   }
 }
 
-async function smoke(executable) {
+function reportDesktopError(error) {
+  console.error("桌面操作未完成：", error.code ?? error.name);
+}
+
+function desktopState() {
+  return {
+    version: app.getVersion(),
+    channel: activeUpdate ? (activeUpdate.sandbox ? "sandbox" : "github") : "offline",
+    historyAvailable: releaseProfile?.kind === "github" && Boolean(activeUpdate),
+    ...preferences.get(),
+    ...desktopUpdater.snapshot(),
+  };
+}
+
+function sendDesktopState() {
+  if (!window || window.isDestroyed() || stopping) return;
+  const state = desktopState();
+  const contents = window.webContents;
+  if (contents.getURL().startsWith(`${origin}/`)) contents.send("workbench:desktop-state", state);
+  if (!tray || tray.isDestroyed()) return;
+  tray.setToolTip(state.showUpdateNotice ? `公众号写作工作台 · 新版 v${state.updateVersion} 可用` : "公众号写作工作台");
+  if (!window.isVisible() && state.showUpdateNotice && state.updateStatus === "available" && trayNoticeVersion !== state.updateVersion) {
+    trayNoticeVersion = state.updateVersion;
+    try {
+      tray.displayBalloon({ title: "工作台有可用更新", content: `新版 v${state.updateVersion}。打开工作台查看。`,
+        iconType: "info", noSound: true, respectQuietTime: true });
+    } catch (error) { reportDesktopError(error); }
+  }
+}
+
+function showWorkbench() {
+  if (!window || window.isDestroyed() || stopping) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
+
+function requestExit() {
+  if (!window || window.isDestroyed()) return;
+  explicitExit = true;
+  window.close();
+}
+
+function showTray() {
+  if (!tray || tray.isDestroyed()) {
+    const icon = nativeImage.createFromPath(path.join(desktopDirectory, "tray-icon.png"));
+    if (icon.isEmpty()) throw new Error("缺少托盘图标。");
+    const menu = Menu.buildFromTemplate([
+      { label: "打开工作台", click: showWorkbench },
+      ...(activeUpdate ? [{ label: "检查更新…", click: () => { void checkFromMenu(); } }] : []),
+      { type: "separator" },
+      { label: "退出程序", click: requestExit },
+    ]);
+    const created = new Tray(icon);
+    try {
+      created.setContextMenu(menu);
+      created.on("double-click", showWorkbench);
+      created.on("balloon-click", showWorkbench);
+      tray = created;
+    } catch (error) {
+      created.destroy();
+      throw error;
+    }
+  }
+  window.hide();
+  sendDesktopState();
+}
+
+function rememberCloseBehavior(behavior) {
+  try {
+    if (preferences.set("closeBehavior", behavior)) sendDesktopState();
+  } catch (error) {
+    reportDesktopError(error);
+    if (window && !window.isDestroyed()) dialog.showErrorBox(title, "无法记住关闭方式，请在设置中重试。");
+  }
+}
+
+function handleWindowClose(event) {
+  if (explicitExit || pendingInstall || stopping) return;
+  const mode = preferences.get().closeBehavior;
+  if (mode === "quit") return;
+  const choice = mode === "tray" ? 0 : testChoices?.close ?? dialog.showMessageBoxSync(window, {
+    type: "question", title, message: "关闭窗口时要怎么做？",
+    detail: "选择后会记住，你可以在设置中修改。缩到托盘时工作台继续运行。",
+    buttons: ["最小化到托盘", "退出程序", "取消"], defaultId: 0, cancelId: 2,
+  });
+  if (choice === 1) {
+    rememberQuit = true;
+    return; // will-prevent-unload can still veto the real exit.
+  }
+  event.preventDefault();
+  if (choice !== 0) return;
+  try {
+    showTray();
+    if (mode === "ask") rememberCloseBehavior("tray");
+  } catch (error) {
+    reportDesktopError(error);
+    showWorkbench();
+    dialog.showErrorBox(title, "托盘不可用，工作台仍保持打开。");
+  }
+}
+
+async function checkFromMenu() {
+  showWorkbench();
+  await desktopUpdater.check();
+  if (!window || window.isDestroyed() || stopping) return;
+  const state = desktopState();
+  const message = state.updateStatus === "available" ? `发现新版 v${state.updateVersion}，请在设置 → 关于与更新中查看。`
+    : state.updateStatus === "current" ? "当前已是最新版本。"
+      : state.updateStatus === "check-failed" ? "检查失败，请确认网络后重试。" : "已有更新操作正在进行。";
+  await dialog.showMessageBox(window, { message }).catch(reportDesktopError);
+}
+
+function bindDesktopControls() {
+  preferences = createDesktopPreferences(path.join(app.getPath("userData"), "workbench"), reportDesktopError);
+  desktopUpdater = createDesktopUpdater({
+    version: app.getVersion(), updater: activeUpdate,
+    getAutoCheck: () => preferences.get().autoCheck,
+    onChange: sendDesktopState, onError: reportDesktopError,
+    async confirm(version) {
+      if (!window || window.isDestroyed()) return false;
+      if (testChoices) {
+        testChoices.confirmations++;
+        return testChoices.install;
+      }
+      const answer = await dialog.showMessageBox(window, {
+        type: "question", title: "工作台更新", message: `下载并安装 v${version}？`,
+        detail: "下载安装前会验证签名。请先保存草稿，未保存的编辑不会被强制关闭。",
+        buttons: ["稍后", "下载安装"], defaultId: 0, cancelId: 0,
+      });
+      return answer.response === 1;
+    },
+    queue: queueInstall, discard: discardUpdate,
+  });
+  ipcMain.handle("workbench:desktop-action", async (event, action, value) => {
+    if (stopping || !isManagedDesktopRequest(window, origin, event)) throw new Error("仅本机桌面主窗口可用。");
+    switch (action) {
+      case "state": return desktopState();
+      case "check": return desktopUpdater.check();
+      case "install": return desktopUpdater.install(value);
+      case "later": return desktopUpdater.later();
+      case "auto":
+        if (preferences.set("autoCheck", value)) desktopUpdater.configureSchedule();
+        sendDesktopState();
+        return;
+      case "close-behavior":
+        if (preferences.set("closeBehavior", value)) sendDesktopState();
+        return;
+      case "history":
+        if (!desktopState().historyAvailable) throw new Error("本机版没有公开更新记录。");
+        return shell.openExternal(`https://github.com/${releaseProfile.repository}/releases`);
+      default: throw new Error("未知桌面操作。");
+    }
+  });
+}
+
+async function smoke(executable, dataDir) {
   const credentials = require("./installed-credentials-smoke.cjs");
-  const ctx = { executable, evidence, origin, rendererJson, smokeRoot, waitFor, window,
-    policy: r1Policy, queueInstall: queueTestInstall, blocked: () => updateBlocked };
+  const ctx = { executable, evidence, origin, rendererJson, smokeRoot, dataDir, waitFor, window,
+    update: activeUpdate, sandboxRelease, queueInstall, blocked: () => updateBlocked, testChoices,
+    tray: () => tray, exit: requestExit };
+  if (sandboxRelease) {
+    assert.equal(dataDir, path.join(process.env.LOCALAPPDATA, release.releaseProduct.dataDirectory, "data"));
+    evidence.checked.push("guest-default-release-appdata-path");
+  }
   if (smokeReopen) {
-    if (r1Policy) await require("./r1-installed-smoke.cjs").verifyReopened(ctx);
+    if (activeUpdate) await require("./r1-installed-smoke.cjs").verifyReopened(ctx);
     await credentials.reopened(ctx);
     evidence.status = "workbench-checks-passed";
-    window.close();
+    requestExit();
     return;
   }
 
@@ -194,7 +350,7 @@ async function smoke(executable) {
     return check.status === 200 && check.data.draft.markdown.includes(add) ? check.data.draft : false;
   }, "保存到隔离 SQLite");
   assert.ok(saved.revision > draft.revision);
-  evidence.hasSqlite = fs.existsSync(path.join(smokeRoot, "data", "app.db"));
+  evidence.hasSqlite = fs.existsSync(path.join(dataDir, "app.db"));
   assert.equal(evidence.hasSqlite, true);
   await waitFor(() => window.webContents.executeJavaScript("document.querySelector('[data-testid=save-status]')?.textContent.includes('已保存')"),
     "工作台确认当前稿件已保存");
@@ -204,27 +360,34 @@ async function smoke(executable) {
   evidence.checked.push("editor-input-save-reopen-exact-markdown");
   evidence.syntheticDraftRevision = saved.revision;
   await credentials.first(ctx);
-  if (r1Policy) {
+  if (activeUpdate) {
     await require("./r1-installed-smoke.cjs").simulate(ctx, saved);
     return;
   }
   evidence.status = "workbench-checks-passed";
-  window.close();
+  requestExit();
 }
 
 async function openWorkbench() {
   if (!app.isPackaged) throw new Error("请运行本机安装包原型，而非开发入口。");
-  if (fs.existsSync(path.join(process.resourcesPath, "r1-update.json"))) {
-    r1Update = require("./signed-update-r1.cjs");
-    r1Policy = r1Update.readR1Policy(process.resourcesPath, os.userInfo().username);
+  if (!release && fs.existsSync(path.join(process.resourcesPath, "r1-update.json"))) {
+    const r1 = require("./signed-update-r1.cjs");
+    const policy = r1.readR1Policy(process.resourcesPath, os.userInfo().username);
+    if (policy) activeUpdate = {
+      origin: policy.origin, sandbox: true,
+      check: (version) => r1.checkR1(policy, version),
+      download: (candidate) => r1.downloadR1(policy, candidate),
+      launch: (staged) => r1.launchR1(staged, policy),
+    };
   }
   const executable = path.join(process.resourcesPath, "node", "node.exe");
   const home = path.join(process.resourcesPath, "workbench");
   const entry = path.join(home, "server.js");
   if (!fs.existsSync(executable) || !fs.existsSync(entry)) throw new Error("缺少随安装包交付的运行资源。");
   const localHome = process.env.LOCALAPPDATA || app.getPath("appData");
-  const dataDir = smokeRoot ? path.join(smokeRoot, "data") : path.join(localHome,
-    r1Policy ? "WechatNotionWorkbenchR1Test" : "WechatNotionWorkbenchCredentialsPreview", "data");
+  const dataDirectory = release?.releaseProduct.dataDirectory ??
+    (activeUpdate ? "WechatNotionWorkbenchR1Test" : "WechatNotionWorkbenchCredentialsPreview");
+  const dataDir = smokeRoot && !sandboxRelease ? path.join(smokeRoot, "data") : path.join(localHome, dataDirectory, "data");
   fs.mkdirSync(dataDir, { recursive: true });
   const token = randomBytes(32).toString("hex");
   port = await choosePort();
@@ -246,7 +409,8 @@ async function openWorkbench() {
       });
       if (!reply.ok) return false;
       const state = await reply.json();
-      return state.desktopCredentialsOnly === true && state.isolatedTestMode === false;
+      return state.desktopCredentialsOnly === !productRuntime &&
+        (state.desktopProduct === true) === productRuntime && state.isolatedTestMode === false;
     } catch (error) {
       if (!["TypeError", "TimeoutError"].includes(error.name)) throw error;
       return false;
@@ -270,13 +434,19 @@ async function openWorkbench() {
     reply({ requestHeaders: { ...details.requestHeaders, [sessionHeader]: token } });
   });
 
-  const menuItems = [{ label: "关闭工作台", click: () => window?.close() }];
-  if (r1Policy) menuItems.unshift({ label: "检查本机测试更新…", click: () => { void checkForTestUpdate(); } });
+  bindDesktopControls();
+  const menuItems = [{ label: "关闭窗口", click: () => window?.close() }, { label: "退出程序", click: requestExit }];
+  if (activeUpdate) menuItems.unshift({
+    label: activeUpdate.sandbox ? "检查本机测试更新…" : "检查更新…", click: () => { void checkFromMenu(); },
+  });
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: "工作台", submenu: menuItems }]));
   window = new BrowserWindow({
     title, width: 1400, height: 950, minWidth: 800, minHeight: 620, show: false, backgroundColor: "#f5f8fa",
-    webPreferences: { session: partition, nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false, devTools: false },
+    webPreferences: { session: partition, nodeIntegration: false, contextIsolation: true, sandbox: true,
+      preload: path.join(desktopDirectory, "preload.cjs"), backgroundThrottling: false, devTools: false },
   });
+  window.on("close", handleWindowClose);
+  window.on("closed", () => { if (rememberQuit) rememberCloseBehavior("quit"); });
   window.on("page-title-updated", (event) => event.preventDefault());
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   const restrictNavigation = (event) => {
@@ -285,22 +455,31 @@ async function openWorkbench() {
   window.webContents.on("will-navigate", restrictNavigation);
   window.webContents.on("will-redirect", restrictNavigation);
   window.webContents.on("will-prevent-unload", (event) => {
-    if (pendingTestInstall) {
-      pendingTestInstall = undefined;
+    if (pendingInstall) {
+      const staged = pendingInstall;
+      pendingInstall = undefined;
       updateBlocked++;
-      if (!smokeResult) dialog.showMessageBoxSync(window, { type: "warning", message: "先保存草稿，再检查和安装更新。" });
+      void discardUpdate(staged);
+      desktopUpdater.blockedByUnsaved();
+      if (!smokeResult) showWorkbench();
       return;
     }
-    if (smokeResult) return;
+    if (smokeResult) {
+      explicitExit = rememberQuit = false;
+      return;
+    }
+    showWorkbench();
     const answer = dialog.showMessageBoxSync(window, {
       type: "warning", message: "还有未保存的修改。要继续编辑，还是放弃修改并关闭？",
       buttons: ["继续编辑", "放弃修改并关闭"], defaultId: 0, cancelId: 0,
     });
     if (answer === 1) event.preventDefault();
+    else explicitExit = rememberQuit = false;
   });
   if (!smokeResult) window.once("ready-to-show", () => window.show());
   await window.loadURL(origin);
-  if (smokeResult) await smoke(executable);
+  desktopUpdater.configureSchedule();
+  if (smokeResult) await smoke(executable, dataDir);
 }
 
 function fail(error) {
@@ -312,6 +491,8 @@ function fail(error) {
 
 async function stopAndRecord() {
   stopping = true;
+  desktopUpdater?.dispose();
+  if (tray && !tray.isDestroyed()) tray.destroy();
   if (server && server.exitCode === null && server.pid) {
     const closed = new Promise((resolve) => server.once("exit", () => resolve(true)));
     server.kill();
@@ -339,15 +520,18 @@ app.on("before-quit", (event) => {
   void (async () => {
     try {
       await stopAndRecord();
-      if (pendingTestInstall) {
-        await r1Update.launchR1(pendingTestInstall, r1Policy);
+      if (pendingInstall) {
+        await activeUpdate.launch(pendingInstall);
         evidence.checked.push("verified-installer-started-after-old-service-stopped");
       }
       if (evidence.status === "workbench-checks-passed") evidence.status = "passed";
     } catch (error) {
       evidence.status = "failed";
       evidence.error = error.message;
-      if (pendingTestInstall && !smokeResult) dialog.showErrorBox(title, "测试更新未能安装。请重新打开原工作台。");
+      if (pendingInstall) {
+        await discardUpdate(pendingInstall);
+        if (!smokeResult) dialog.showErrorBox(title, "更新未能安装。请重新打开原工作台。");
+      }
     } finally {
       evidence.browserOutsideRequestsBlocked = externalBlocked;
       try {
@@ -365,6 +549,6 @@ app.on("before-quit", (event) => {
 if (!app.requestSingleInstanceLock()) {
   fail(new Error("另一份桌面原型已打开。"));
 } else {
-  app.on("second-instance", () => window?.focus());
+  app.on("second-instance", showWorkbench);
   app.whenReady().then(openWorkbench).catch(fail);
 }

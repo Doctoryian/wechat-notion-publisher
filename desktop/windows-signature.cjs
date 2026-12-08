@@ -36,19 +36,23 @@ function assertAuthenticode(result, required = {}) {
   if (required.productVersion && result.productVersion !== required.productVersion) {
     throw new Error("安装包版本与更新清单不一致。");
   }
+  if (required.productName && result.productName !== required.productName) {
+    throw new Error("安装包不属于预期的产品。");
+  }
 }
 
 function inspectExecutable(file) {
   const script = [
     "$p=$env:WX_R1_SIGNATURE_TARGET;",
     "$s=Get-AuthenticodeSignature -LiteralPath $p;",
+    "$v=(Get-Item -LiteralPath $p).VersionInfo;",
     "$hash='';",
     "if($null -ne $s.SignerCertificate){",
     "$h=[Security.Cryptography.SHA256]::Create();",
     "try {$hash=[BitConverter]::ToString($h.ComputeHash($s.SignerCertificate.RawData)).Replace('-','')} finally {$h.Dispose()}",
     "};",
     "[pscustomobject]@{status=$s.Status.ToString();type=$s.SignatureType.ToString();signerSha256=$hash;",
-    "hasTimestamp=($null -ne $s.TimeStamperCertificate);productVersion=(Get-Item -LiteralPath $p).VersionInfo.ProductVersion}",
+    "hasTimestamp=($null -ne $s.TimeStamperCertificate);productVersion=$v.ProductVersion;productName=$v.ProductName}",
     "| ConvertTo-Json -Compress",
   ].join(" ");
   try {
@@ -63,3 +67,4 @@ function verifyExecutable(file, required) {
 }
 
 module.exports = { assertAuthenticode, runWindowsPowerShell, verifyExecutable };
+

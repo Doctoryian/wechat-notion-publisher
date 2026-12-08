@@ -26,6 +26,7 @@ import zlib from "node:zlib";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
+const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 function parseArgs(argv) {
   const opts = {
@@ -42,7 +43,7 @@ function parseArgs(argv) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-if (!["baseline", "a1", "audit-ai"].includes(opts.mode)) {
+if (invokedDirectly && !["baseline", "a1", "audit-ai"].includes(opts.mode)) {
   console.error(`Unsupported --mode=${opts.mode}. Use --mode=baseline, --mode=a1 or --mode=audit-ai.`);
   process.exit(1);
 }
@@ -1665,7 +1666,11 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error("VERIFY_FAILED:", err);
-  process.exit(1);
-});
+export { CdpClient, buildCleanIsolatedEnv, findChromeBinary, getFreePort, startMockPlatformServer };
+
+if (invokedDirectly) {
+  main().catch((err) => {
+    console.error("VERIFY_FAILED:", err);
+    process.exit(1);
+  });
+}

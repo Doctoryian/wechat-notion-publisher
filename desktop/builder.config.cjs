@@ -1,6 +1,6 @@
 const path = require("node:path");
 const { electronVersion } = require("./runtime-inputs.json");
-const root = path.dirname(__dirname);
+const root = path.dirname(path.dirname(module.filename));
 
 module.exports = {
   appId: "local.evidence.wechatnotion.credentials",
@@ -10,7 +10,7 @@ module.exports = {
   electronDist: path.join(root, "downloads"),
   directories: { output: path.join(root, "dist") },
   asar: true,
-  files: ["main.cjs", "installed-credentials-smoke.cjs", "package.json"],
+  files: ["main.cjs", "desktop-controls.cjs", "preload.cjs", "tray-icon.png", "installed-credentials-smoke.cjs", "package.json"],
   npmRebuild: false,
   extraResources: [
     { from: path.join(root, "payload", "workbench"), to: "workbench", filter: ["**/*"] },
@@ -22,7 +22,7 @@ module.exports = {
   nsis: {
     oneClick: true,
     perMachine: false,
-    artifactName: "WechatNotionWorkbenchCredentialsPreview-${version}-x64-Setup.exe",
+    artifactName: `WechatNotionWorkbenchCredentialsPreview-\${version}-x64-Setup.exe`,
     runAfterFinish: false,
     createDesktopShortcut: true,
     createStartMenuShortcut: true,

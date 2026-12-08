@@ -1,0 +1,174 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { createHash, generateKeyPairSync, sign } = require("node:crypto");
+const fs = require("node:fs");
+const test = require("node:test");
+const { assertAuthenticode } = require("./windows-signature.cjs");
+
+test("the correct publisher and version cannot authorize a different Windows product", () => {
+  const signerSha256 = "a".repeat(64);
+  const result = {
+    status: "Valid", type: "Authenticode", signerSha256, hasTimestamp: true,
+    productVersion: "1.2.3", productName: "Another product from the same publisher",
+  };
+  const required = { signerSha256, productVersion: "1.2.3", productName: "Wechat Notion Workbench" };
+  assert.throws(() => assertAuthenticode(result, required), /产品/);
+  assert.doesNotThrow(() => assertAuthenticode({ ...result, productName: required.productName }, required));
+});
+
+const repository = "fixture/workbench-releases";
+const leaf = "b".repeat(64);
+const rotated = "c".repeat(64);
+const bytes = Buffer.from("isolated synthetic installer bytes");
+const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+const profile = { schema: 1, kind: "github", repository,
+  manifestPublicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64") };
+const originalPayload = {
+  schema: 1, repository, product: "wechat-notion-workbench", version: "1.2.3",
+  file: "WechatNotionWorkbench-1.2.3-x64-Setup.exe", size: bytes.length,
+  sha256: createHash("sha256").update(bytes).digest("hex"), signerSha256: leaf,
+  sourceCommit: "a".repeat(40),
+};
+const latest = "https://github.com/" + repository + "/releases/latest/download/workbench-update.json";
+const tagged = "https://github.com/" + repository + "/releases/download/v1.2.3/";
+
+function envelope(fields = {}, untrustedKey = false) {
+  const payload = Buffer.from(JSON.stringify({ ...originalPayload, ...fields }));
+  const key = untrustedKey ? generateKeyPairSync("ed25519").privateKey : privateKey;
+  return JSON.stringify({ payload: payload.toString("base64"), signature: sign(null, payload, key).toString("base64") });
+}
+
+function fixture(t, { fields = {}, document = envelope(fields), installer = bytes, signer, timestamp = true } = {}) {
+  const { createReleaseUpdater } = require("./release-update.cjs");
+  const requests = [];
+  const signatures = [];
+  let installs = 0;
+  const updater = createReleaseUpdater(profile, "local-user", {
+    request: (url, options) => {
+      requests.push(url);
+      assert.equal(options.credentials, "omit");
+      assert.equal(options.headers, undefined);
+      if (url === latest) return new globalThis.Response(document);
+      if (url === tagged + originalPayload.file) return new globalThis.Response(installer);
+      assert.fail("unexpected request: " + url);
+    },
+    verifyExecutable: (file, required) => {
+      signatures.push(required);
+      assert.equal(required.requireTimestamp, true);
+      assertAuthenticode({
+        status: "Valid", type: "Authenticode", productVersion: originalPayload.version,
+        productName: "Wechat Notion Workbench", signerSha256: signer ?? leaf, hasTimestamp: timestamp,
+      }, required);
+      assert.ok(fs.existsSync(file));
+    },
+    runInstaller: (file) => { assert.ok(fs.existsSync(file)); installs++; },
+  });
+  return { ...updater, requests, signatures, installs: () => installs,
+    async stage(candidate) {
+      const staged = await updater.download(candidate);
+      t.after(() => updater.discard(staged));
+      return staged;
+    } };
+}
+
+test("disabled builds have no updater, and a sandbox policy cannot be used outside the guest", () => {
+  const { createReleaseUpdater } = require("./release-update.cjs");
+  const noTransport = { request: () => assert.fail("a disabled/invalid profile cannot reach the network") };
+  assert.equal(createReleaseUpdater({ schema: 1, kind: "disabled" }, "local", noTransport), null);
+  assert.throws(() => createReleaseUpdater({
+    ...profile, kind: "windows-sandbox", port: 32001,
+  }, "local", noTransport), /沙盒/);
+  for (const patch of [{ origin: "http://127.0.0.1" }, { repository: "fixture/../elsewhere" },
+    { manifestPublicKey: Buffer.from("invalid key").toString("base64") }]) {
+    assert.throws(() => createReleaseUpdater({ ...profile, ...patch }, "local", noTransport), /配置|公钥/);
+  }
+});
+
+test("rejects unsigned, tampered, and wrong-repository manifests before requesting any installer", async (t) => {
+  const changed = JSON.parse(envelope());
+  changed.payload = Buffer.from(JSON.stringify({ ...originalPayload, signerSha256: rotated })).toString("base64");
+  for (const document of [JSON.stringify(originalPayload), envelope({}, true), JSON.stringify(changed),
+    envelope({ repository: "unrelated/repository" }), envelope({ file: "../other.exe" }),
+    envelope({ size: 512 * 1024 * 1024 + 1 }), envelope({ sourceCommit: "" }),
+    envelope({ version: "1.2.3-preview" }), "x".repeat(9000)]) {
+    const client = fixture(t, { document });
+    await assert.rejects(() => client.check("1.2.2"), /清单|签名|大小|版本/);
+    assert.deepEqual(client.requests, [latest]);
+    assert.equal(client.installs(), 0);
+  }
+});
+
+test("only a numerically newer stable version may be staged", async (t) => {
+  const client = fixture(t);
+  assert.equal(await client.check("1.2.3"), null);
+  assert.equal(await client.check("1.10.0"), null);
+  await assert.rejects(() => client.check("1.2.3-preview"), /版本/);
+  await assert.rejects(() => client.download({ ...originalPayload }), /清单/);
+  const candidate = await client.check("1.2.2");
+  assert.equal(candidate.version, "1.2.3");
+  assert.ok(Object.isFrozen(candidate));
+  const staged = await client.stage(candidate);
+  await client.launch(staged);
+  assert.equal(client.signatures.length, 2);
+  assert.equal(client.installs(), 1);
+});
+
+test("the original manifest key can authorize a new Windows certificate, not vice versa", async (t) => {
+  const approved = fixture(t, { fields: { signerSha256: rotated }, signer: rotated });
+  await approved.launch(await approved.stage(await approved.check("1.2.2")));
+  assert.equal(approved.signatures[0].signerSha256, rotated);
+  assert.equal(approved.installs(), 1);
+  const unapproved = fixture(t, { signer: rotated });
+  await assert.rejects(unapproved.download(await unapproved.check("1.2.2")), /发布者/);
+  assert.equal(unapproved.installs(), 0);
+  const noTimestamp = fixture(t, { timestamp: false });
+  await assert.rejects(noTimestamp.download(await noTimestamp.check("1.2.2")), /时间戳/);
+  assert.equal(noTimestamp.installs(), 0);
+});
+
+test("truncated, oversized, changed, and post-download tampered installers never launch", async (t) => {
+  for (const installer of [bytes.subarray(1), Buffer.concat([bytes, bytes]), Buffer.alloc(bytes.length)]) {
+    const client = fixture(t, { installer });
+    await assert.rejects(client.download(await client.check("1.2.2")), /大小|校验/);
+    assert.equal(client.signatures.length, 0);
+    assert.equal(client.installs(), 0);
+  }
+  const client = fixture(t);
+  const staged = await client.stage(await client.check("1.2.2"));
+  fs.writeFileSync(staged.file, Buffer.alloc(bytes.length));
+  await assert.rejects(client.launch(staged), /校验/);
+  assert.equal(client.installs(), 0);
+});
+
+test("GitHub redirects remain pinned to the release repository and allowed asset origins", async () => {
+  const { createReleaseUpdater } = require("./release-update.cjs");
+  const cdn = "https://release-assets.githubusercontent.com/synthetic-asset?fixture=1";
+  const paths = [latest, tagged + "workbench-update.json", cdn];
+  const requested = [];
+  const client = createReleaseUpdater(profile, "local", {
+    request(url, options) {
+      const step = requested.length;
+      requested.push(url);
+      assert.equal(options.redirect, "manual");
+      assert.equal(options.credentials, "omit");
+      assert.equal(url, paths[step]);
+      return step < 2 ? globalThis.Response.redirect(paths[step + 1]) : new globalThis.Response(envelope());
+    },
+  });
+  assert.equal((await client.check("1.2.2")).version, "1.2.3");
+  assert.deepEqual(requested, paths);
+  for (const location of ["https://github.com/unrelated/repo/releases/download/v1.2.3/workbench-update.json",
+    "http://release-assets.githubusercontent.com/insecure", "https://release-assets.githubusercontent.com.evil.invalid/a",
+    "https://placeholder@release-assets.githubusercontent.com/a", "blob:https://release-assets.githubusercontent.com/fixture",
+    tagged + "another.json"]) {
+    let count = 0;
+    const hostile = createReleaseUpdater(profile, "local", {
+      request: () => {
+        assert.equal(++count, 1, "invalid redirect must not be followed");
+        return globalThis.Response.redirect(location);
+      },
+    });
+    await assert.rejects(hostile.check("1.2.2"), /重定向/);
+  }
+});
