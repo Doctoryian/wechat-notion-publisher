@@ -1,0 +1,42 @@
+# 更新日志（Changelog）
+
+本项目版本变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，版本号遵循语义化版本规范。
+
+---
+
+## [v0.2.0] - 2026-12-08
+
+### 新增（Added）
+- **AI 写作助理 2.0（方案 A）**
+  - 新增统一 SSE 流式接口 `POST /api/ai/stream`，同时支持 OpenAI 兼容协议与 Google Gemini（密钥仅走 `x-goog-api-key` 请求头），兼容忽略 `stream: true` 返回 JSON 的中转接口，支持 60s 连接超时 / 180s 总超时与客户端中止即刻取消上游请求。
+  - 新增 **划词局部改写（`selection_rewrite`）**：Markdown 编辑器底部零跳动划词快捷栏（去 AI 味 / 扩写丰富 / 精简凝练 / 更口语 / 自定义改写），触发前自动保存草稿并在冲突时拦截；服务端与客户端双重 R05 防覆盖门禁（校验修订号、Markdown 模式、UTF-16 精确选区范围与 SHA-256 内容哈希），多行替换自动对齐原稿 CRLF / LF。
+  - 新增 **写作人设与文首/文末片段库**（`ai_personas` 表 + `/api/ai/personas`）：内置 4 套只读专栏风格模板，支持复制为自定义、增删改与默认人设切换，以及手动一键插入文首导语 / 文末引导。
+  - 新增 **按草稿隔离的多轮流式对话**（`ai_chat_messages` 表 + `/api/ai/chat`）：删除草稿原子级联清理记录，失败或中止绝不写入脏消息，支持 4 组快捷开场词、一键「插入光标处」与「复制」。
+  - 新增 **两段式发前合规与 AI 腔体检**（`src/lib/compliance-check.ts` + `POST /api/ai/audit`）：第一阶段本机零外连即时扫描微信诱导分享、广告法极限词、高频 AI 腔与超长段落（严格遵循 CommonMark 围栏代码块跳过规则），点击直接定位高亮到编辑器精确行号；第二阶段显式手动触发 AI 语义深审（先保存未落盘编辑，范围与 6000 字披露严格一致）。
+- **Windows 桌面端完整工作台与签名更新体系**
+  - 新增 Electron 托盘控制（`desktop/desktop-controls.cjs`、`desktop/tray-icon.png`）、受管 `preload.cjs` 与完整工作台 / 凭据隔离双模式策略（`src/lib/desktop-mode.ts`、`src/lib/desktop-request-policy.ts`）。
+  - 新增发行版签名更新清单校验（Ed25519 + Windows Authenticode + SHA-256）及 R1 沙盒升级验证脚本（`desktop/release-update.cjs`、`desktop/verify-release-candidate.cjs`、`scripts/verify-desktop-product.mjs`）。
+- **微信公众号 HTML 10 项规范兼容与新手配置升级**
+  - 全量主题内联渲染与 HTML 精修净化严格对齐微信编辑器规则（禁止 `<style>`/`class`/`id`/`<div>`、单位行高、窄字体白名单、十六进制颜色、图片样式与空白压缩）。
+  - 新增推稿前作者 ≤ 16 字（含默认作者兜底）与正文 HTML 20,000 字符 / 1MB 官方上限预检；新增可选「外链转文末参考链接」开关。
+  - 设置页新增国内外 8 家主流 AI 模型一键预设与 Notion 数据库链接自动提取 Database ID（自动忽略 `?v=` 视图 ID）。
+- **新增项目文档与验收脚本**
+  - 新增根目录 `README.md`、`CHANGELOG.md` 与 AI 写作助理 2.0 隔离浏览器 E2E 验证脚本 `scripts/verify-ai-v2-browser.mjs`。
+
+### 修复（Fixed）
+- 修复 CRLF 草稿在 CodeMirror 6 中选区偏移与 JS 字符串索引不一致导致的 `selection_rewrite` 误报 `409` 问题，以及多行改写混入孤立 LF 的问题。
+- 修复跨 TCP 分片拆分 `\r\n\r | \n` 边界时的 SSE 帧丢失问题，并为流式关闭补充 `ERR_INVALID_STATE` 保护与 `reader.releaseLock()` 释放。
+- 修复流式 OpenAI 请求未复用官方 GPT-6 / Kimi K3 `shouldUseProviderTemperature` 策略的问题，并补充 Gemini `AIza...` 密钥脱敏。
+- 修复主工作区 `tsconfig.json` 未排除 `out/` 历史桌面构建目录导致的本地 `typecheck`/`build` 干扰。
+
+### 验证摘要（Verified）
+- `npm run typecheck`、`npm run lint -- --max-warnings=0`、`npm run build` 全绿通过。
+- Web / API / AI 2.0 单测 **82 / 82** 通过；桌面端策略与更新单测 **23 / 23** 通过。
+- 隔离浏览器 E2E（CDP 阻断全部站外请求，`externalRequests=0`）：AI 2.0 `7/7`、A1 `18/18`、A2 `9/9`、A3 `7/7` 全部通过。
+
+---
+
+## [v0.1.0] - 2026-12-01
+
+### 初始基线（Initial Baseline）
+- 导入公众号写作工作台隔离源码基线（`7e03c39`）：包含本地 SQLite 草稿库、Windows DPAPI 密钥存储、CodeMirror 6 Markdown / HTML 双模式编辑器、12 套内置与自定义 CSS 主题、Notion 导入与回写、受控微信公众号草稿箱推送（R01–R08 硬保障）、第一版 AI 副驾驶与 OpenCode 本地 `/api/v1/*` API。
