@@ -2,13 +2,17 @@
 param(
     [string]$InputsDirectory,
     [ValidatePattern('\A(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\z')]
-    [string]$CandidateVersion
+    [string]$CandidateVersion,
+    [switch]$ForSigning
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) {
     throw 'This package entrypoint supports 64-bit Windows only.'
+}
+if ($ForSigning -and $PSBoundParameters.ContainsKey('CandidateVersion')) {
+    throw 'ForSigning uses the locked project version; do not pass CandidateVersion.'
 }
 
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
@@ -37,6 +41,14 @@ function Confirm-InputHash([string]$File, [string]$Expected) {
     if ((Get-ArtifactSha256 $File) -ne $Expected) {
         throw ('SHA256 mismatch for packaging input: ' + (Split-Path $File -Leaf))
     }
+}
+
+function Get-SigningStage {
+    $config = & $nodeInput (Join-Path $desktop 'release-preflight.cjs') stage
+    if ($LASTEXITCODE -ne 0) { throw 'Release staging preflight failed. No installer approved.' }
+    $stage = $config | ConvertFrom-Json
+    if ($stage.status -cne 'unsigned-for-signing') { throw 'Invalid signing stage.' }
+    return $stage
 }
 
 function New-WorkDirectory {
@@ -72,6 +84,10 @@ $nodeInput = Join-Path $inputs 'node/node.exe'
 $license = Join-Path $inputs 'node/LICENSE'
 $electronZip = Join-Path $inputs ('downloads/' + $pins.electronArchive)
 Confirm-InputHash $nodeInput $pins.nodeExeSha256
+if ($ForSigning) {
+    $stage = Get-SigningStage
+    $CandidateVersion = $stage.version
+}
 Confirm-InputHash $license $pins.nodeLicenseSha256
 Confirm-InputHash $electronZip $pins.electronZipSha256
 $cacheInput = Join-Path $inputs 'cache/electron-builder'
@@ -144,11 +160,17 @@ if ($CandidateVersion) {
     foreach ($name in $builder, 'release-update.cjs', 'update-artifact.cjs', 'windows-signature.cjs') {
         Copy-Item -LiteralPath (Join-Path $desktop $name) -Destination $shell
     }
-    # Only the isolated staging package is given the stable identity; the live feed is not configurable here.
+    # The public verification key belongs only in the opt-in signing build.
     $package.name = 'wechat-notion-workbench'
+    $package.author = 'Doctoryian'
     $package.version = $CandidateVersion
     $package | Add-Member -NotePropertyName workbenchRuntime -NotePropertyValue $runtimeMode
-    $package | Add-Member -NotePropertyName workbenchRelease -NotePropertyValue @{schema=1;kind='disabled'}
+    $profileConfig = @{schema=1;kind='disabled'}
+    if ($ForSigning) {
+        $buildProfile = 'github-awaiting-signature'
+        $profileConfig = @{schema=1;kind='github';repository=$stage.repository;manifestPublicKey=$env:WORKBENCH_RELEASE_MANIFEST_PUBLIC_KEY}
+    }
+    $package | Add-Member -NotePropertyName workbenchRelease -NotePropertyValue $profileConfig
     [IO.File]::WriteAllText((Join-Path $shell 'package.json'), ($package | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
 }
 Copy-PackagingTree (Join-Path $desktop 'node_modules') (Join-Path $shell 'node_modules')
@@ -207,6 +229,7 @@ try {
         throw 'Next.js standalone build did not produce server.js.'
     }
     Copy-PackagingTree $standalone $payload
+    Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.txt') -Destination $payload
     Copy-PackagingTree (Join-Path $web '.next/static') (Join-Path $payload '.next/static')
     if (Test-Path -LiteralPath (Join-Path $web 'public') -PathType Container) {
         Copy-PackagingTree (Join-Path $web 'public') (Join-Path $payload 'public')
@@ -219,6 +242,7 @@ try {
     try {
         $eslint = Join-Path $web 'node_modules/eslint/bin/eslint.js'
         Invoke-PackagingStep 'shell-lint' $node @($eslint, '--no-config-lookup', '--rule', 'no-unused-vars:error', '--rule', 'no-unreachable:error', '--max-warnings=0', '*.cjs')
+        if ($ForSigning) { $env:WX_RELEASE_STAGE_KEY_SHA256 = $stage.manifestKeySha256 }
         Invoke-PackagingStep 'pack' $node @('node_modules/electron-builder/cli.js', '--config', $builder, '--win', 'nsis', '--x64', '--publish', 'never')
     } finally { Pop-Location }
 } finally {
@@ -230,6 +254,12 @@ try {
     }
 }
 
+if ($ForSigning) {
+    $after = Get-SigningStage
+    if (($after | ConvertTo-Json -Compress) -cne ($stage | ConvertTo-Json -Compress)) {
+        throw 'Release inputs changed during packaging. No installer approved.'
+    }
+}
 $installer = @(Get-ChildItem -LiteralPath (Join-Path $work 'dist') -Filter '*-Setup.exe' -File)
 if ($installer.Count -ne 1) { throw 'Expected exactly one generated installer.' }
 $null = New-Item -ItemType Directory -Path $release
@@ -241,7 +271,7 @@ if ($sha -ne (Get-ArtifactSha256 $installer[0].FullName)) {
     throw 'Installer copy changed after packaging.'
 }
 Set-Content -LiteralPath (Join-Path $release 'SHA256.txt') -Encoding Ascii -Value ($sha + '  ' + $installer[0].Name)
-[ordered]@{
+$receipt = [ordered]@{
     version = $package.version
     installer = $installer[0].Name
     sha256 = $sha
@@ -249,9 +279,14 @@ Set-Content -LiteralPath (Join-Path $release 'SHA256.txt') -Encoding Ascii -Valu
     electron = $pins.electronVersion
     profile = $buildProfile
     runtimeMode = $runtimeMode
-    releaseUpdateEnabled = $false
+    releaseUpdateEnabled = [bool]$ForSigning
     signed = $false
-} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $release 'build.json') -Encoding UTF8
+}
+if ($ForSigning) {
+    $receipt.signingStage = $stage
+    Write-Warning 'UNSIGNED signing input only. Do not install, publish or distribute.'
+}
+$receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $release 'build.json') -Encoding UTF8
 Write-Information "INSTALLER=$copied" -InformationAction Continue
 Write-Information "STAGING=$work" -InformationAction Continue
 

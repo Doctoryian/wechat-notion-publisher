@@ -2,7 +2,26 @@
 
 一款运行在 **Windows 本机回环 (`127.0.0.1`)** 的微信公众号全流程写作、排版、AI 副驾驶与受控草稿箱推送工作台。支持本地 Markdown / HTML 双模式精修、Notion 文章导入与状态回写、微信公众号 HTML 全量兼容性净化、多模型 SSE 流式 AI 写作助理 2.0，以及 Windows 独立桌面端打包。
 
-> **安全边界**：本工作台严格坚持「**仅建草稿、绝不群发**」「**本机 DPAPI 加密存密钥、绝不回显与上传**」「**所有外连动作由用户显式触发**」。仓库仅包含源代码，不包含 `.env`、SQLite 运行库或任何真实凭据。
+> **仅建草稿，不群发。** 凭据使用 Windows DPAPI 在本机加密保存。使用外部功能时，工作台会向你配置的相应服务发送所需的认证信息和内容。纯本地写稿无需配置账号。
+
+## Windows 桌面版 · v0.2.1
+
+从 [GitHub Releases](https://github.com/Doctoryian/wechat-notion-publisher/releases/tag/v0.2.1) 下载 **`WechatNotionWorkbench-0.2.1-x64-Setup.exe`** 和 `SHA256.txt`。Windows x64 安装包已包含运行环境，不需要另装 Node.js。源码压缩包不是安装器。
+
+**安装包未签名**，Windows 可能显示「未知发布者」。在下载目录打开 PowerShell：
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\WechatNotionWorkbench-0.2.1-x64-Setup.exe
+Get-Content .\SHA256.txt
+```
+
+两处摘要必须一致；摘要只能校验文件，不能证明发布者身份。若来源存疑、摘要不符或系统阻止运行，请停止安装，不要关闭系统保护。
+
+从 v0.2.0 升级时，先保存稿件并完全退出工作台（若已缩到托盘，右键选择「退出程序」），把 `%LOCALAPPDATA%\WechatNotionWorkbench\data` 整个目录备份到私密位置，再用同一 Windows 账户安装。重新打开后核对「连接设置 → 关于与更新」、文章库和图片。
+
+本版仅支持手动更新。「查看 GitHub 发行页」会用默认浏览器打开本仓库的发行记录；工作台不会后台检查、下载或安装更新。旧版 v0.2.0 需要自行打开上面的链接。
+
+第三方组件的许可和署名见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)，安装后也可在 `resources\workbench` 中查阅。
 
 ---
 
@@ -31,11 +50,11 @@
 ### 4. 新手友好配置、Notion 联动与桌面端
 - **设置页低门槛引导**：内置国内外 8 家主流模型一键预设（自动填充 Base URL、推荐模型与任务分组，填入 API Key 即可使用）；支持 Notion 数据库链接自动提取 Database ID（自动忽略 `?v=` 视图 ID）与可选建稿后状态回写；公众号凭据采用三态只读检测（不强刷令牌、不上传素材、不创建草稿）。
 - **Windows 桌面端支持**：提供受管回环窗口、系统托盘控制、完整工作台与凭据隔离双模式策略，以及 Ed25519 签名更新清单 + Authenticode 校验链路。
-- **OpenCode / 本地脚本 API（`/api/v1/*`）**：仅绑定 `127.0.0.1`，通过 `Authorization: Bearer` 鉴权（禁止 URL 传令牌），完整复用草稿确认、图片硬门槛与防重放状态机。
+- **OpenCode / 本地脚本 API（`/api/v1/*`，仅源码运行，桌面版关闭）**：仅绑定 `127.0.0.1`，通过 `Authorization: Bearer` 鉴权（禁止 URL 传令牌），完整复用草稿确认、图片硬门槛与防重放状态机。
 
 ---
 
-## 环境要求
+## 从源码运行：环境要求
 
 - **操作系统**：Windows 10 / 11（使用系统原生 DPAPI 加密本机密钥库；其他平台仅用于纯源码测试）
 - **Node.js**：`v22.15+` 或 `v24+`（需内置 `node:sqlite`）
@@ -43,7 +62,7 @@
 
 ---
 
-## 快速开始
+## 从源码运行：快速开始
 
 ### 1. 安装依赖
 
@@ -95,7 +114,7 @@ npm run lint -- --max-warnings=0
 # Web / API / 合规 / AI 写作助理 2.0 单元测试（82 项）
 npm run test
 
-# 桌面端策略与签名更新单元测试（23 项）
+# 桌面端策略、更新校验与发行预检测试
 node --test desktop/*.test.cjs
 
 # 隔离浏览器端到端验证（自动使用本机 Chrome/Edge + 本地回环 Mock 服务）
@@ -128,13 +147,21 @@ node scripts/verify-a3-browser.mjs
 
 ---
 
-## 桌面端离线打包（可选）
+## 桌面端离线打包（仅维护者）
+
+在 Windows x64 上按两个锁文件安装依赖，按 [runtime-inputs.json](desktop/runtime-inputs.json) 准备受校验的 Node.js、Electron 和打包工具缓存。默认输入路径是 `out/desktop-build-inputs`：`node/node.exe`、`node/LICENSE`、`downloads/<Electron 归档>` 和 `cache/electron-builder/<各缓存目录>`。
 
 ```powershell
-npm run desktop:package
+npm ci --ignore-scripts
+npm ci --prefix desktop --ignore-scripts
+# 完整工作台，无在线更新
+npm run desktop:package -- -CandidateVersion 0.2.1
+# 用构建输出的 STAGING 绝对路径运行隔离验收
+node scripts/verify-desktop-product.mjs "<STAGING>"
 ```
 
-打包产物与临时构建目录默认输出至 `.gitignore` 忽略的 `out/` 与 `desktop/dist/`，不会混入源码仓库。
+不传版本号时生成隔离预览包，不能用于升级。产物位于 `out/desktop-builds`，打包命令不会上传文件。
+`desktop:release:stage`、`plan`、`prepare` 和 `check` 是独立的签名发行预检工具，不用于本次手动发行。没有可信安装包签名和签名清单，不得启用应用内更新。
 
 ---
 

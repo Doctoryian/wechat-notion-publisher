@@ -148,7 +148,7 @@ function desktopState() {
   return {
     version: app.getVersion(),
     channel: activeUpdate ? (activeUpdate.sandbox ? "sandbox" : "github") : "offline",
-    historyAvailable: releaseProfile?.kind === "github" && Boolean(activeUpdate),
+    historyAvailable: productRuntime && Boolean(release),
     ...preferences.get(),
     ...desktopUpdater.snapshot(),
   };
@@ -289,8 +289,8 @@ function bindDesktopControls() {
         if (preferences.set("closeBehavior", value)) sendDesktopState();
         return;
       case "history":
-        if (!desktopState().historyAvailable) throw new Error("本机版没有公开更新记录。");
-        return shell.openExternal(`https://github.com/${releaseProfile.repository}/releases`);
+        if (!desktopState().historyAvailable) throw new Error("当前模式不能打开公开发行页。");
+        return shell.openExternal(`https://github.com/${release.releaseProduct.repository}/releases`);
       default: throw new Error("未知桌面操作。");
     }
   });

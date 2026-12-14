@@ -172,3 +172,67 @@ test("GitHub redirects remain pinned to the release repository and allowed asset
     await assert.rejects(hostile.check("1.2.2"), /重定向/);
   }
 });
+
+test("mixed-case GitHub identity works across configuration, signed bytes and both download redirects", async (t) => {
+  const { createReleaseUpdater } = require("./release-update.cjs");
+  const configured = "Doctoryian/wechat-notion-publisher";
+  const canonical = configured.toLowerCase();
+  const mixedTag = tagged.replace(repository, "Doctoryian/Wechat-Notion-Publisher");
+  const paths = [
+    latest.replace(repository, canonical), mixedTag + "workbench-update.json",
+    "https://release-assets.githubusercontent.com/Manifest?x=Signature",
+    tagged.replace(repository, canonical) + originalPayload.file, mixedTag + originalPayload.file,
+    "https://objects.githubusercontent.com/Installer?x=Signature",
+  ];
+  const requests = [];
+  const client = createReleaseUpdater({ ...profile, repository: configured }, "local", {
+    request(url, options) {
+      const step = requests.length;
+      assert.equal(url, paths[step]);
+      requests.push(url);
+      assert.equal(options.redirect, "manual");
+      if (step === 2) return new globalThis.Response(envelope({ repository: configured.toUpperCase() }));
+      if (step === 5) return new globalThis.Response(bytes);
+      return globalThis.Response.redirect(paths[step + 1]);
+    },
+    verifyExecutable: (_file, required) => assert.equal(required.signerSha256, leaf),
+  });
+  const candidate = await client.check("1.2.2");
+  assert.equal(candidate.repository, canonical);
+  const staged = await client.download(candidate);
+  t.after(() => client.discard(staged));
+  assert.deepEqual(requests, paths);
+});
+
+test("only owner and repository ignore ASCII case; routes, names and signed bytes stay exact", async () => {
+  const { readReleasePolicy, createReleaseUpdater } = require("./release-update.cjs");
+  for (const invalid of [" Fixture/repo", "fixture/repo\n", "K/repo", "a/Ｆ", "x/%2e", "a/b/c", "a/.."]) {
+    assert.throws(() => readReleasePolicy({ ...profile, repository: invalid }), /配置/);
+  }
+  const recased = JSON.parse(envelope());
+  recased.payload = Buffer.from(JSON.stringify({ ...originalPayload, repository: repository.toUpperCase() })).toString("base64");
+  const forged = createReleaseUpdater(profile, "local", { request: () => new globalThis.Response(JSON.stringify(recased)) });
+  await assert.rejects(forged.check("1.0.0"), /签名/);
+  const at = tagged.replace(repository, repository.toUpperCase());
+  const file = "workbench-update.json";
+  for (const location of [
+    at + file.toUpperCase(), at.replace("releases/", "Releases/") + file, at + file + "?token=no",
+    at.replace("FIXTURE", "%46IXTURE") + file, at.replace("FIXTURE", "FIXTURE2") + file,
+    at.replace("RELEASES/", "RELEASES-extra/") + file, at.replace("/v1", "/V1") + file, at + file + "/extra",
+  ]) {
+    const client = createReleaseUpdater(profile, "local", { request: (url) => {
+      assert.equal(url, latest, "invalid redirect must not be followed");
+      return globalThis.Response.redirect(location);
+    } });
+    await assert.rejects(client.check("1.0.0"), /重定向/);
+  }
+  for (const location of [at + originalPayload.file.toLowerCase(), at.replace("1.2.3", "1.2.4") + originalPayload.file,
+    at.replace("FIXTURE", "other") + originalPayload.file, at + originalPayload.file + "#extra"]) {
+    const client = createReleaseUpdater(profile, "local", { request: (url) => {
+      if (url === latest) return new globalThis.Response(envelope());
+      assert.equal(url, tagged + originalPayload.file);
+      return globalThis.Response.redirect(location);
+    } });
+    await assert.rejects(client.download(await client.check("1.0.0")), /重定向/);
+  }
+});

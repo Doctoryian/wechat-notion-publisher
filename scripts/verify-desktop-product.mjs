@@ -153,6 +153,12 @@ async function main() {
   const service = path.join(resources, "workbench");
   const node = path.join(resources, "node", "node.exe");
   assert.ok(fs.statSync(path.join(service, "server.js")).isFile() && fs.statSync(node).isFile());
+  const notice = "THIRD_PARTY_NOTICES.txt";
+  assert.deepEqual(fs.readFileSync(path.join(service, notice)), fs.readFileSync(new URL("../" + notice, import.meta.url)));
+  assert.ok(!fs.existsSync(path.join(resources, "elevate.exe")));
+  assert.ok(!fs.existsSync(path.join(service, "node_modules", "sharp")));
+  const img = path.join(service, "node_modules", "@img");
+  assert.ok(!fs.existsSync(img) || !fs.readdirSync(img).some((name) => name.startsWith("sharp-")));
   const dir = fs.mkdtempSync(path.join(work, "product-verification-"));
   console.log("PRODUCT_VERIFICATION=" + dir);
   const mock = await startMockPlatformServer();
@@ -202,7 +208,12 @@ async function main() {
       const { draft } = await json(await post("/api/notion", { action: "import_page", sourceId: source.id,
         pageUrlOrId: listing.items[0].pageId, fromDatabase: true }), 201);
       assert.ok(draft.markdown.includes("模拟 Notion 单页导入") && draft.coverAssetId);
-      passed("Notion list and import persisted a draft with a cover");
+      const cover = await read("/api/assets/" + encodeURIComponent(draft.coverAssetId));
+      assert.equal(cover.status, 200);
+      assert.match(cover.headers.get("content-type"), /^image\//);
+      assert.ok((await cover.arrayBuffer()).byteLength > 0);
+      assert.equal((await read("/_next/image?url=%2Fapi%2Fassets%2Fcover&w=640&q=75")).status, 404);
+      passed("Notion import persisted a readable local cover without the Next image optimizer");
 
       const { candidate } = await json(await post("/api/ai", { draftId: draft.id, expectedRevision: draft.revision,
         providerId: provider.id, taskType: "polish" }), 200);

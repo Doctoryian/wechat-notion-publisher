@@ -162,13 +162,17 @@ export function DesktopSettings() {
           <button type="button" className="studio-button studio-button-small" data-testid="desktop-check-update"
             disabled={!enabled || busy} onClick={() => run(bridge.check)}>检查更新</button>
           <button type="button" className="studio-button studio-button-small"
-            disabled={!state.historyAvailable} onClick={() => run(bridge.openHistory)}>更新记录</button>
+            disabled={!state.historyAvailable} onClick={() => run(bridge.openHistory)}>
+            {!enabled && state.historyAvailable ? "查看 GitHub 发行页" : "更新记录"}
+          </button>
           {version && <button type="button" className="studio-button studio-button-small studio-button-primary"
             data-testid="desktop-install-update" disabled={busy}
             onClick={() => run(() => bridge.install(version))}>下载并安装 v{version}</button>}
         </div>
         <p role="status" data-testid="desktop-update-status" data-status={state.updateStatus} className="text-sm">
-          {statusText[state.updateStatus]} {state.checkedAt ? `上次成功检查：${new Date(state.checkedAt).toLocaleString("zh-CN")}` : ""}
+          {!enabled && state.historyAvailable
+            ? "此版本未签名，不会自动检查或安装更新。请前往 GitHub 核对版本并手动下载安装。"
+            : statusText[state.updateStatus]} {state.checkedAt ? `上次成功检查：${new Date(state.checkedAt).toLocaleString("zh-CN")}` : ""}
         </p>
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" data-testid="desktop-auto-check" disabled={!enabled} checked={enabled && state.autoCheck}

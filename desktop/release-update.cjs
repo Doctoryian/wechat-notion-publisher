@@ -1,12 +1,13 @@
 "use strict";
 
-const { createPublicKey, verify: verifyManifestSignature } = require("node:crypto");
+const { createHash, createPublicKey, verify: verifyManifestSignature } = require("node:crypto");
 const { TextDecoder } = require("node:util");
 const { verifyExecutable: nativeVerify } = require("./windows-signature.cjs");
 const { maxInstallerSize, assertArtifactBytes, stageArtifact, removeStagedArtifact,
   runInstaller: nativeInstaller } = require("./update-artifact.cjs");
 
 const releaseProduct = Object.freeze({
+  repository: "Doctoryian/wechat-notion-publisher",
   appId: "com.wechatnotion.workbench",
   packageName: "wechat-notion-workbench",
   productName: "Wechat Notion Workbench",
@@ -37,6 +38,14 @@ function readBase64(value) {
   return bytes.toString("base64") === value ? bytes : null;
 }
 
+// Only GitHub's owner/repository pair is case-insensitive. Reject non-ASCII
+// before folding so Unicode lookalikes cannot become a trusted identifier.
+function repositoryId(value) {
+  if (typeof value !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(value)) return null;
+  return value.toLowerCase();
+}
+
 function readReleasePolicy(profile, username) {
   const sandbox = profile?.kind === "windows-sandbox";
   if (profile?.schema === 1 && profile.kind === "disabled" && hasKeys(profile, ["schema", "kind"])) return null;
@@ -45,9 +54,9 @@ function readReleasePolicy(profile, username) {
   }
   const fields = ["schema", "kind", "repository", "manifestPublicKey"];
   if (sandbox) fields.push("port");
+  const repository = repositoryId(profile?.repository);
   if (!hasKeys(profile, fields) || profile.schema !== 1 || (!sandbox && profile.kind !== "github") ||
-      typeof profile.repository !== "string" || profile.repository.trim() !== profile.repository ||
-      !/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9][a-z0-9_.-]{0,99}$/.test(profile.repository) ||
+      !repository ||
       (sandbox && (!Number.isInteger(profile.port) || profile.port < 1024 || profile.port > 65535))) {
     throw new Error("桌面发行配置无效。");
   }
@@ -61,7 +70,8 @@ function readReleasePolicy(profile, username) {
     throw new Error("发行配置的更新清单公钥无效。", { cause: error });
   }
   return Object.freeze({
-    sandbox, repository: profile.repository, publicKey,
+    sandbox, repository, publicKey,
+    manifestKeySha256: createHash("sha256").update(profile.manifestPublicKey, "base64").digest("hex"),
     origin: sandbox ? "http://127.0.0.1:" + profile.port : github,
   });
 }
@@ -74,7 +84,9 @@ function parseJson(bytes) {
   }
 }
 
-function selectCandidate(policy, envelope, installed) {
+function verifyReleaseManifest(policy, bytes) {
+  if (bytes.length > manifestLimit) throw new Error("更新清单超过大小限制。");
+  const envelope = parseJson(bytes);
   if (!hasKeys(envelope, ["payload", "signature"])) throw new Error("更新清单必须带签名。");
   const payload = readBase64(envelope.payload);
   const signature = readBase64(envelope.signature);
@@ -82,17 +94,15 @@ function selectCandidate(policy, envelope, installed) {
     throw new Error("更新清单签名未通过。");
   }
   const info = parseJson(payload);
-  const version = releaseVersion(info?.version);
   if (!hasKeys(info, ["schema", "repository", "product", "version", "file", "size", "sha256", "signerSha256", "sourceCommit"]) ||
-      info.schema !== 1 || info.repository !== policy.repository || info.product !== releaseProduct.packageName ||
-      !version || info.file !== fileName(info.version) || !Number.isSafeInteger(info.size) ||
+      info.schema !== 1 || repositoryId(info.repository) !== policy.repository || info.product !== releaseProduct.packageName ||
+      !releaseVersion(info.version) || info.file !== fileName(info.version) || !Number.isSafeInteger(info.size) ||
       info.size < 1 || info.size > maxInstallerSize || !isHex(info.sha256, 64) ||
       !isHex(info.signerSha256, 64) || !isHex(info.sourceCommit, 40)) {
     throw new Error("更新清单的仓库、产品、版本、大小或摘要不符。");
   }
-  const difference = version.map((part, index) => part - installed[index]).find((part) => part !== 0);
-  if (!difference || difference < 0) return null;
-  return Object.freeze({ ...info, sha256: info.sha256.toLowerCase(), signerSha256: info.signerSha256.toLowerCase() });
+  return Object.freeze({ ...info, repository: policy.repository, sha256: info.sha256.toLowerCase(),
+    signerSha256: info.signerSha256.toLowerCase(), sourceCommit: info.sourceCommit.toLowerCase() });
 }
 
 function nextAssetUrl(current, location, policy, manifest) {
@@ -100,12 +110,16 @@ function nextAssetUrl(current, location, policy, manifest) {
   const next = new URL(location, current);
   if (next.protocol !== "https:" || next.username || next.password || next.hash) return null;
   if (assetOrigins.has(next.origin)) return next;
-  if (next.origin !== github || next.search || !manifest) return null;
-  const downloads = "/" + policy.repository + "/releases/download/v";
-  const latest = "/" + policy.repository + "/releases/latest/download/" + manifestFile;
-  if (current.pathname !== latest || !next.pathname.startsWith(downloads)) return null;
-  const [version, name, extra] = next.pathname.slice(downloads.length).split("/");
-  return releaseVersion(version) && name === manifestFile && extra === undefined ? next : null;
+  if (next.origin !== github || next.search || location.includes("?") || location.includes("#")) return null;
+  const [, owner, repo, ...route] = next.pathname.split("/");
+  if (repositoryId(owner + "/" + repo) !== policy.repository) return null;
+  const from = current.pathname.split("/").slice(3).join("/");
+  // A same-repo canonical URL may change spelling, never the requested asset.
+  if (route.join("/") === from && current.pathname !== next.pathname) return next;
+  if (!manifest || from !== "releases/latest/download/" + manifestFile) return null;
+  const [releases, download, tag, name] = route;
+  return route.length === 4 && releases === "releases" && download === "download" &&
+    tag.startsWith("v") && releaseVersion(tag.slice(1)) && name === manifestFile ? next : null;
 }
 
 async function getAsset(policy, route, timeout, request, manifest = false) {
@@ -159,8 +173,11 @@ function createReleaseUpdater(profile, username, {
         if (size > manifestLimit) throw new Error("更新清单超过大小限制。");
         chunks.push(chunk);
       }
-      const candidate = selectCandidate(policy, parseJson(Buffer.concat(chunks)), installed);
-      if (candidate) candidates.add(candidate);
+      const candidate = verifyReleaseManifest(policy, Buffer.concat(chunks));
+      const version = releaseVersion(candidate.version);
+      const difference = version.map((part, index) => part - installed[index]).find((part) => part !== 0);
+      if (!difference || difference < 0) return null;
+      candidates.add(candidate);
       return candidate;
     },
     async download(candidate) {
@@ -181,4 +198,5 @@ function createReleaseUpdater(profile, username, {
   });
 }
 
-module.exports = { releaseProduct, manifestFile, fileName, releaseVersion, readReleasePolicy, createReleaseUpdater };
+module.exports = { releaseProduct, manifestFile, manifestLimit, fileName, releaseVersion,
+  readReleasePolicy, verifyReleaseManifest, createReleaseUpdater };

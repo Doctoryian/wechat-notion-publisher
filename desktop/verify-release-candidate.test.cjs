@@ -11,8 +11,9 @@ const { assertAuthenticode } = require("./windows-signature.cjs");
 
 const signerSha256 = "a".repeat(64);
 const version = "0.1.0";
+const productName = "Wechat Notion Workbench";
 const signedMetadata = {
-  status: "Valid", type: "Authenticode", signerSha256, hasTimestamp: true, productVersion: version,
+  status: "Valid", type: "Authenticode", signerSha256, hasTimestamp: true, productVersion: version, productName,
 };
 
 function fixture(t) {
@@ -34,11 +35,12 @@ test("checks the bytes and the pinned Windows signature before reporting success
     ...artifact, sha256: artifact.sha256.toUpperCase(), signerSha256: signerSha256.toUpperCase(),
   }, (file, required) => {
     assert.equal(file, artifact.installer);
-    assert.deepEqual(required, { signerSha256, productVersion: version, requireTimestamp: true });
+    assert.deepEqual(required, { signerSha256, productVersion: version, productName, requireTimestamp: true });
     assertAuthenticode(signedMetadata, required);
   });
   assert.deepEqual(result, {
     status: "passed", version, file: path.basename(artifact.installer), sha256: artifact.sha256,
+    size: fs.statSync(artifact.installer).size,
   });
 });
 
@@ -58,6 +60,8 @@ test("rejects missing or malformed fingerprints, a trial version and non-EXE inp
   await assert.rejects(verifyReleaseCandidate({ ...artifact, signerSha256: "" }, unreachable), /发布者.*指纹/);
   await assert.rejects(verifyReleaseCandidate({ ...artifact, sha256: "a".repeat(64) + "\n" }, unreachable), /SHA-256/);
   await assert.rejects(verifyReleaseCandidate({ ...artifact, version: "0.1.0-r1.2" }, unreachable), /正式版本/);
+  await assert.rejects(verifyReleaseCandidate({ ...artifact, version: "0.1.65536" }, unreachable), /正式版本/);
+  await assert.rejects(verifyReleaseCandidate({ ...artifact, signerSha256: "0".repeat(64) }, unreachable), /指纹/);
   await assert.rejects(verifyReleaseCandidate({ ...artifact, installer: path.dirname(artifact.installer) }, unreachable), /本机.*\.exe/);
   await assert.rejects(verifyReleaseCandidate({ ...artifact, installer: path.join(path.dirname(artifact.installer), "missing.exe") }, unreachable), /无法读取/);
 });
@@ -72,11 +76,20 @@ test("requires an embedded trusted signature, the right publisher, a timestamp a
     [{ signerSha256: "b".repeat(64) }, /签名/],
     [{ hasTimestamp: false }, /时间戳/],
     [{ productVersion: "0.1.1" }, /版本/],
+    [{ productName: "Wechat Notion Workbench Credentials Preview" }, /产品/],
   ]) {
     await assert.rejects(verifyReleaseCandidate(artifact, (_file, required) => {
       assertAuthenticode({ ...signedMetadata, ...invalid }, required);
     }), message);
   }
+});
+
+test("a file replaced during Windows verification cannot yield a success receipt", async (t) => {
+  const { verifyReleaseCandidate } = require("./verify-release-candidate.cjs");
+  const artifact = fixture(t);
+  await assert.rejects(verifyReleaseCandidate(artifact, (file) => {
+    fs.writeFileSync(file, Buffer.alloc(fs.statSync(file).size));
+  }), /完整性|摘要/);
 });
 
 test("the CLI exits nonzero and does not print a passing receipt on invalid input", () => {
