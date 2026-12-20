@@ -1,6 +1,8 @@
 "use strict";
 
 const os = require("node:os");
+const path = require("node:path");
+const { prepareInstaller } = require("./installer-build.cjs");
 const base = require("./builder.config.cjs");
 const pkg = require("./package.json");
 const { readDesktopRuntime } = require("./desktop-controls.cjs");
@@ -28,6 +30,17 @@ module.exports = {
   executableName: releaseProduct.executableName,
   files: [...base.files.filter((name) => name !== "installed-credentials-smoke.cjs"), "release-update.cjs", "update-artifact.cjs", "windows-signature.cjs",
     ...(policy?.sandbox ? ["installed-credentials-smoke.cjs", "r1-installed-smoke.cjs"] : [])],
-  // The per-user installer does not need an elevation helper.
-  nsis: { ...base.nsis, packElevateHelper: false, artifactName: `${releaseProduct.executableName}-\${version}-x64-Setup.exe` },
+  afterPack: ({ appOutDir }) => { prepareInstaller(appOutDir); },
+  nsis: {
+    ...base.nsis,
+    oneClick: false,
+    // Our MUI directory page has an upgrade guard instead of a substring check.
+    include: path.join(__dirname, "installer.nsh"),
+    installerLanguages: ["zh_CN"],
+    allowElevation: false,
+    packElevateHelper: false,
+    runAfterFinish: true,
+    uninstallDisplayName: releaseProduct.productName,
+    artifactName: `${releaseProduct.executableName}-\${version}-x64-Setup.exe`,
+  },
 };

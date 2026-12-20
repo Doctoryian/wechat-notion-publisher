@@ -5,41 +5,65 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const closeBehaviors = new Set(["ask", "tray", "quit"]);
-const defaults = Object.freeze({ closeBehavior: "ask", autoCheck: true });
+const minimizeBehaviors = new Set(["taskbar", "tray"]);
+const defaults = Object.freeze({ closeBehavior: "ask", minimizeBehavior: "taskbar", autoCheck: null,
+  skippedVersion: null, windowState: null });
+
+function validWindow(value) {
+  return value && typeof value === "object" && Object.keys(value).length === 5 &&
+    [value.x, value.y, value.width, value.height].every((n) => Number.isInteger(n) && Math.abs(n) < 100000) &&
+    value.width > 0 && value.height > 0 && typeof value.maximized === "boolean";
+}
+
+function validPreference(name, value) {
+  switch (name) {
+    case "closeBehavior": return closeBehaviors.has(value);
+    case "minimizeBehavior": return minimizeBehaviors.has(value);
+    case "autoCheck": return typeof value === "boolean";
+    case "skippedVersion": return value === null || (typeof value === "string" && value.trim() === value &&
+      /^(?:0|[1-9]\d{0,4})(?:\.(?:0|[1-9]\d{0,4})){2}$/.test(value) && value.split(".").every((n) => +n <= 65535));
+    case "windowState": return validWindow(value);
+    default: return false;
+  }
+}
 
 function readDesktopRuntime(packageInfo) {
-  if (packageInfo.workbenchRuntime === undefined) return "preview";
+  if (packageInfo.workbenchRuntime === undefined && (!packageInfo.workbenchRelease ||
+      packageInfo.workbenchRelease.kind === "windows-sandbox")) return "preview";
   if (packageInfo.workbenchRuntime !== "product" ||
-      !["disabled", "github"].includes(packageInfo.workbenchRelease?.kind)) {
+      !["disabled", "notify", "github"].includes(packageInfo.workbenchRelease?.kind)) {
     throw new Error("桌面运行模式与打包配置不匹配。");
   }
   return "product";
 }
 
-function createDesktopPreferences(directory, onError) {
+function createDesktopPreferences(directory, onError, { sandbox = false } = {}) {
   const file = path.join(directory, "desktop-preferences.json");
-  let current = defaults;
+  let current = sandbox ? Object.freeze({ ...defaults, autoCheck: true }) : defaults;
   try {
     const stored = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (stored?.schema !== 1 || !closeBehaviors.has(stored.closeBehavior) || typeof stored.autoCheck !== "boolean") {
+    if (stored?.schema === 1 && closeBehaviors.has(stored.closeBehavior) && typeof stored.autoCheck === "boolean") {
+      // In v0.2.1 the disabled checkbox concealed a default true, not consent to contact GitHub.
+      current = Object.freeze({ ...defaults, closeBehavior: stored.closeBehavior, autoCheck: stored.autoCheck ? null : false });
+    } else if (stored?.schema === 2 && Object.keys(defaults).every((key) =>
+      ((key === "autoCheck" || key === "windowState") && stored[key] === null) || validPreference(key, stored[key]))) {
+      current = Object.freeze(Object.fromEntries(Object.keys(defaults).map((key) => [key, stored[key]])));
+    } else {
       throw new Error("桌面偏好格式无效。");
     }
-    current = Object.freeze({ closeBehavior: stored.closeBehavior, autoCheck: stored.autoCheck });
   } catch (error) {
     if (error.code !== "ENOENT") onError(error);
   }
   return {
     get: () => current,
     set(name, value) {
-      const valid = (name === "closeBehavior" && closeBehaviors.has(value)) ||
-        (name === "autoCheck" && typeof value === "boolean");
-      if (!valid) throw new Error("无效的桌面偏好。");
-      if (current[name] === value) return false;
+      if (!validPreference(name, value)) throw new Error("无效的桌面偏好。");
+      if (current[name] === value || (name === "windowState" && Object.keys(value).every((k) => value[k] === current.windowState?.[k]))) return false;
       const next = Object.freeze({ ...current, [name]: value });
       const temporary = `${file}.${randomBytes(8).toString("hex")}.tmp`;
       try {
         fs.mkdirSync(directory, { recursive: true });
-        fs.writeFileSync(temporary, JSON.stringify({ schema: 1, ...next }), { flag: "wx" });
+        fs.writeFileSync(temporary, JSON.stringify({ schema: 2, ...next }), { flag: "wx" });
         fs.renameSync(temporary, file);
       } catch (error) {
         if (error.code !== "EEXIST") {
@@ -67,6 +91,7 @@ function isManagedDesktopRequest(window, origin, event) {
 
 function createDesktopUpdater({
   version, updater, getAutoCheck, onChange, onError, confirm, queue, discard,
+  getSkippedVersion = () => null, saveSkippedVersion,
   schedule = setTimeout, cancel = clearTimeout, startDelay = 5000, interval = 4 * 60 * 60 * 1000,
 }) {
   let status = updater ? "idle" : "disabled";
@@ -110,10 +135,10 @@ function createDesktopUpdater({
       cancel(timer);
       timer = undefined;
     }
-    if (!updater || disposed || !getAutoCheck()) return;
+    if (!updater || disposed || getAutoCheck() !== true) return;
     timer = schedule(async () => {
       timer = undefined;
-      if (disposed || !getAutoCheck()) return;
+      if (disposed || getAutoCheck() !== true) return;
       await check();
       if (timer === undefined) arm(interval);
     }, delay);
@@ -124,7 +149,9 @@ function createDesktopUpdater({
       updateStatus: status,
       checkedAt,
       updateVersion: candidate?.version ?? null,
-      showUpdateNotice: Boolean(candidate && candidate.version !== snoozedVersion),
+      updateNotes: candidate?.notes ?? "",
+      canInstall: updater?.canInstall === true,
+      showUpdateNotice: Boolean(candidate && candidate.version !== snoozedVersion && candidate.version !== getSkippedVersion()),
     }),
     check,
     configureSchedule: () => arm(startDelay),
@@ -132,7 +159,17 @@ function createDesktopUpdater({
       snoozedVersion = candidate?.version;
       if (!disposed) onChange();
     },
+    skip(expectedVersion) {
+      if (!updater || !saveSkippedVersion || disposed || checking || installing || status === "installing" ||
+          (expectedVersion !== null && (!candidate || candidate.version !== expectedVersion))) {
+        throw new Error("版本状态已变化，请重新检查。");
+      }
+      saveSkippedVersion(expectedVersion);
+      snoozedVersion = undefined;
+      onChange();
+    },
     async install(expectedVersion) {
+      if (updater?.canInstall !== true) throw new Error("此版本仅支持手动下载安装。");
       if (!updater || disposed || !candidate || candidate.version !== expectedVersion) {
         throw new Error("新版版本已变化或不可用，请重新检查。");
       }

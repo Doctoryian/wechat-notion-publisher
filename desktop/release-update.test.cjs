@@ -33,6 +33,61 @@ const originalPayload = {
 const latest = "https://github.com/" + repository + "/releases/latest/download/workbench-update.json";
 const tagged = "https://github.com/" + repository + "/releases/download/v1.2.3/";
 
+const repoUrl = "https://github.com/Doctoryian/wechat-notion-publisher/releases";
+const notification = { schema: 1, kind: "notify" };
+const published = {
+  tag_name: "v0.10.0", draft: false, prerelease: false, html_url: repoUrl + "/tag/v0.10.0",
+  body: "## 新版\r\n写稿\u202e更顺畅\u0000\n" + "好".repeat(3000),
+  assets: [{ name: "WechatNotionWorkbench-0.10.0-x64-Setup.exe", state: "uploaded", size: 1000,
+    browser_download_url: repoUrl + "/download/v0.10.0/WechatNotionWorkbench-0.10.0-x64-Setup.exe" }],
+};
+
+test("notify uses one fixed unauthenticated request, plain notes and no installer capability", async () => {
+  const { createReleaseUpdater, releasePage } = require("./release-update.cjs");
+  let calls = 0;
+  const client = createReleaseUpdater(notification, "local", {
+    request(url, options) {
+      calls++;
+      assert.equal(url, "https://api.github.com/repos/Doctoryian/wechat-notion-publisher/releases/latest");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.credentials, "omit");
+      assert.ok(options.signal instanceof AbortSignal);
+      assert.deepEqual(Object.keys(options.headers).sort(), ["Accept", "User-Agent"]);
+      return globalThis.Response.json(published);
+    },
+    runInstaller: () => assert.fail("must never install"),
+  });
+  assert.equal(calls, 0);
+  assert.equal(client.canInstall, false);
+  for (const name of ["download", "launch", "discard"]) assert.equal(client[name], undefined);
+  const candidate = await client.check("0.9.9");
+  assert.equal(calls, 1);
+  assert.equal(candidate.version, "0.10.0");
+  assert.ok(candidate.notes.startsWith("## 新版\n写稿更顺畅\n"));
+  assert.ok(candidate.notes.length <= 1200);
+  assert.deepEqual(Object.keys(candidate).sort(), ["notes", "version"]);
+  assert.equal(releasePage(candidate.version), published.html_url);
+  assert.throws(() => releasePage("../x"));
+  assert.equal(await client.check("0.10.0"), null);
+  assert.equal(await client.check("1.0.0"), null);
+  await assert.rejects(client.check("dev"), /版本/);
+  assert.equal(calls, 3);
+});
+
+test("notify fails closed for incomplete releases, bad URLs, oversized data, redirects and rate limits", async () => {
+  const { createReleaseUpdater } = require("./release-update.cjs");
+  assert.throws(() => createReleaseUpdater({ ...notification, repository }, "local"), /配置/);
+  const fake = { ...published.assets[0], browser_download_url: "https://example.invalid/file.exe" };
+  const cases = [{ tag_name: "v0.10.0-beta" }, { tag_name: "v0.10.0\n" }, { draft: true }, { prerelease: true },
+    { assets: [] }, { assets: [fake] }, { assets: [{ ...published.assets[0], state: "open" }] },
+    { html_url: "https://example.invalid/fake" }, { body: "a".repeat(300000) }];
+  for (const reply of [...cases.map((patch) => globalThis.Response.json({ ...published, ...patch })),
+    globalThis.Response.redirect("https://other.invalid"), new globalThis.Response(null, { status: 403 }), new globalThis.Response("bad json")]) {
+    const client = createReleaseUpdater(notification, "local", { request: () => reply });
+    await assert.rejects(client.check("0.3.0"));
+  }
+});
+
 function envelope(fields = {}, untrustedKey = false) {
   const payload = Buffer.from(JSON.stringify({ ...originalPayload, ...fields }));
   const key = untrustedKey ? generateKeyPairSync("ed25519").privateKey : privateKey;
@@ -62,7 +117,7 @@ function fixture(t, { fields = {}, document = envelope(fields), installer = byte
       }, required);
       assert.ok(fs.existsSync(file));
     },
-    runInstaller: (file) => { assert.ok(fs.existsSync(file)); installs++; },
+    runInstaller: (file, options) => { assert.ok(fs.existsSync(file)); assert.equal(options.restart, true); installs++; },
   });
   return { ...updater, requests, signatures, installs: () => installs,
     async stage(candidate) {

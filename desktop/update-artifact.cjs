@@ -54,13 +54,13 @@ async function stageArtifact(candidate, openBody, verify) {
   }
 }
 
-function runInstaller(file) {
+function runInstaller(file, { restart = false } = {}) {
   const keys = ["SystemRoot", "windir", "SystemDrive", "ComSpec", "TEMP", "TMP", "LOCALAPPDATA",
     "APPDATA", "USERPROFILE", "ProgramData", "USERNAME", "USERDOMAIN", "OS", "PROCESSOR_ARCHITECTURE"];
   const env = Object.fromEntries(keys.flatMap((key) => process.env[key] ? [[key, process.env[key]]] : []));
   env.Path = path.join(process.env.SystemRoot || "C:\\Windows", "System32");
   return new Promise((resolve, reject) => {
-    const installer = spawn(file, ["/S", "--updated"], {
+    const installer = spawn(file, ["/S", "--updated", ...(restart ? ["--force-run"] : [])], {
       cwd: path.dirname(file), env, detached: true, stdio: "ignore", windowsHide: true,
     });
     installer.once("error", reject);

@@ -1,6 +1,6 @@
 "use strict";
 
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session, shell, Tray } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, screen, session, shell, Tray } = require("electron");
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
@@ -10,6 +10,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
 const { createDesktopPreferences, createDesktopUpdater, isManagedDesktopRequest, readDesktopRuntime } = require("./desktop-controls.cjs");
+const { fitWindow, bindWindowPreferences, createSystemActions } = require("./windows-integration.cjs");
 
 const desktopDirectory = path.dirname(module.filename);
 const loopback = "127.0.0.1";
@@ -46,6 +47,9 @@ let tray;
 let trayNoticeVersion;
 let explicitExit = false;
 let rememberQuit = false;
+let askingClose = false;
+let systemActions;
+let loginState = "unavailable";
 
 app.commandLine.appendSwitch("disable-background-networking");
 app.commandLine.appendSwitch("disable-component-update");
@@ -145,13 +149,23 @@ function reportDesktopError(error) {
 }
 
 function desktopState() {
+  const { closeBehavior, minimizeBehavior, autoCheck, skippedVersion } = preferences.get();
   return {
     version: app.getVersion(),
-    channel: activeUpdate ? (activeUpdate.sandbox ? "sandbox" : "github") : "offline",
+    channel: !activeUpdate ? "offline" : activeUpdate.sandbox ? "sandbox" : activeUpdate.canInstall ? "github" : "notify",
     historyAvailable: productRuntime && Boolean(release),
-    ...preferences.get(),
+    systemAvailable: productRuntime && process.platform === "win32",
+    loginState, closeBehavior, minimizeBehavior, autoCheck, skippedVersion,
     ...desktopUpdater.snapshot(),
   };
+}
+
+function refreshLoginState() {
+  try { loginState = systemActions.loginState(); }
+  catch (error) {
+    loginState = "unavailable";
+    reportDesktopError(error);
+  }
 }
 
 function sendDesktopState() {
@@ -189,7 +203,7 @@ function showTray() {
     if (icon.isEmpty()) throw new Error("缺少托盘图标。");
     const menu = Menu.buildFromTemplate([
       { label: "打开工作台", click: showWorkbench },
-      ...(activeUpdate ? [{ label: "检查更新…", click: () => { void checkFromMenu(); } }] : []),
+      ...(activeUpdate ? [{ label: "检查更新…", click: () => { void checkFromMenu().catch(reportDesktopError); } }] : []),
       { type: "separator" },
       { label: "退出程序", click: requestExit },
     ]);
@@ -217,29 +231,48 @@ function rememberCloseBehavior(behavior) {
   }
 }
 
-function handleWindowClose(event) {
-  if (explicitExit || pendingInstall || stopping) return;
-  const mode = preferences.get().closeBehavior;
-  if (mode === "quit") return;
-  const choice = mode === "tray" ? 0 : testChoices?.close ?? dialog.showMessageBoxSync(window, {
-    type: "question", title, message: "关闭窗口时要怎么做？",
-    detail: "选择后会记住，你可以在设置中修改。缩到托盘时工作台继续运行。",
-    buttons: ["最小化到托盘", "退出程序", "取消"], defaultId: 0, cancelId: 2,
-  });
-  if (choice === 1) {
-    rememberQuit = true;
-    return; // will-prevent-unload can still veto the real exit.
-  }
-  event.preventDefault();
-  if (choice !== 0) return;
+function minimizeToTray(remember = false) {
+  if (stopping || pendingInstall || explicitExit || !window || window.isDestroyed()) return;
   try {
     showTray();
-    if (mode === "ask") rememberCloseBehavior("tray");
+    if (remember) rememberCloseBehavior("tray");
   } catch (error) {
     reportDesktopError(error);
     showWorkbench();
     dialog.showErrorBox(title, "托盘不可用，工作台仍保持打开。");
   }
+}
+
+async function askBeforeClosing() {
+  if (askingClose) return;
+  askingClose = true;
+  try {
+    const choice = testChoices ? { response: testChoices.close, checkboxChecked: true } : await dialog.showMessageBox(window, {
+      type: "question", title, message: "关闭窗口时要怎么做？",
+      detail: "缩到托盘后可双击图标返回当前稿件。关闭方式可在「设置 → 通用」修改。",
+      buttons: ["最小化到托盘", "退出程序", "取消"], defaultId: 0, cancelId: 2,
+      checkboxLabel: "记住我的选择", checkboxChecked: true,
+    });
+    if (stopping || explicitExit || pendingInstall || !window || window.isDestroyed()) return;
+    if (choice.response === 0) minimizeToTray(choice.checkboxChecked);
+    if (choice.response === 1) {
+      rememberQuit = choice.checkboxChecked;
+      requestExit(); // Only persist after a real close, never after an unsaved-draft veto.
+    }
+  } finally { askingClose = false; }
+}
+
+function handleWindowClose(event) {
+  if (explicitExit || pendingInstall || stopping) return;
+  const mode = preferences.get().closeBehavior;
+  if (mode === "quit") return;
+  event.preventDefault();
+  if (mode === "tray") minimizeToTray();
+  else void askBeforeClosing().catch((error) => {
+    reportDesktopError(error);
+    showWorkbench();
+    dialog.showErrorBox(title, "无法打开关闭选项，工作台仍保持打开。");
+  });
 }
 
 async function checkFromMenu() {
@@ -253,11 +286,16 @@ async function checkFromMenu() {
   await dialog.showMessageBox(window, { message }).catch(reportDesktopError);
 }
 
-function bindDesktopControls() {
-  preferences = createDesktopPreferences(path.join(app.getPath("userData"), "workbench"), reportDesktopError);
+function bindDesktopControls(dataDir) {
+  preferences = createDesktopPreferences(path.join(app.getPath("userData"), "workbench"), reportDesktopError,
+    { sandbox: sandboxRelease });
+  systemActions = createSystemActions({ app, shell, dataDir, enabled: productRuntime && process.platform === "win32" });
+  refreshLoginState();
   desktopUpdater = createDesktopUpdater({
     version: app.getVersion(), updater: activeUpdate,
     getAutoCheck: () => preferences.get().autoCheck,
+    getSkippedVersion: () => preferences.get().skippedVersion,
+    saveSkippedVersion: (value) => preferences.set("skippedVersion", value),
     onChange: sendDesktopState, onError: reportDesktopError,
     async confirm(version) {
       if (!window || window.isDestroyed()) return false;
@@ -279,12 +317,30 @@ function bindDesktopControls() {
     switch (action) {
       case "state": return desktopState();
       case "check": return desktopUpdater.check();
-      case "install": return desktopUpdater.install(value);
+      case "install":
+        if (activeUpdate?.canInstall !== true) throw new Error("本机版仅支持手动下载安装。");
+        return desktopUpdater.install(value);
       case "later": return desktopUpdater.later();
+      case "skip": return desktopUpdater.skip(value);
+      case "release":
+        if (!productRuntime || !activeUpdate || !value || desktopUpdater.snapshot().updateVersion !== value) {
+          throw new Error("版本已变化，请重新检查。");
+        }
+        return shell.openExternal(release.releasePage(value));
       case "auto":
+        if (!activeUpdate) throw new Error("未启用更新。");
         if (preferences.set("autoCheck", value)) desktopUpdater.configureSchedule();
         sendDesktopState();
         return;
+      case "minimize-behavior":
+        if (preferences.set("minimizeBehavior", value)) sendDesktopState();
+        return;
+      case "login":
+        try { systemActions.setLogin(value); }
+        finally { refreshLoginState(); sendDesktopState(); }
+        return;
+      case "open-data": return systemActions.openData();
+      case "uninstall": return systemActions.openUninstall();
       case "close-behavior":
         if (preferences.set("closeBehavior", value)) sendDesktopState();
         return;
@@ -369,12 +425,12 @@ async function smoke(executable, dataDir) {
 }
 
 async function openWorkbench() {
-  if (!app.isPackaged) throw new Error("请运行本机安装包原型，而非开发入口。");
+  if (!app.isPackaged) throw new Error("请从已安装的工作台启动，而非开发入口。");
   if (!release && fs.existsSync(path.join(process.resourcesPath, "r1-update.json"))) {
     const r1 = require("./signed-update-r1.cjs");
     const policy = r1.readR1Policy(process.resourcesPath, os.userInfo().username);
     if (policy) activeUpdate = {
-      origin: policy.origin, sandbox: true,
+      origin: policy.origin, sandbox: true, canInstall: true,
       check: (version) => r1.checkR1(policy, version),
       download: (candidate) => r1.downloadR1(policy, candidate),
       launch: (staged) => r1.launchR1(staged, policy),
@@ -434,17 +490,20 @@ async function openWorkbench() {
     reply({ requestHeaders: { ...details.requestHeaders, [sessionHeader]: token } });
   });
 
-  bindDesktopControls();
+  bindDesktopControls(dataDir);
   const menuItems = [{ label: "关闭窗口", click: () => window?.close() }, { label: "退出程序", click: requestExit }];
   if (activeUpdate) menuItems.unshift({
-    label: activeUpdate.sandbox ? "检查本机测试更新…" : "检查更新…", click: () => { void checkFromMenu(); },
+    label: activeUpdate.sandbox ? "检查本机测试更新…" : "检查更新…", click: () => { void checkFromMenu().catch(reportDesktopError); },
   });
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: "工作台", submenu: menuItems }]));
+  const { maximized, ...geometry } = fitWindow(screen, preferences.get().windowState);
   window = new BrowserWindow({
-    title, width: 1400, height: 950, minWidth: 800, minHeight: 620, show: false, backgroundColor: "#f5f8fa",
+    title, ...geometry, show: false, backgroundColor: "#f5f8fa", icon: path.join(desktopDirectory, "tray-icon.png"),
     webPreferences: { session: partition, nodeIntegration: false, contextIsolation: true, sandbox: true,
       preload: path.join(desktopDirectory, "preload.cjs"), backgroundThrottling: false, devTools: false },
   });
+  bindWindowPreferences(window, preferences, minimizeToTray, reportDesktopError);
+  window.on("focus", () => { refreshLoginState(); sendDesktopState(); });
   window.on("close", handleWindowClose);
   window.on("closed", () => { if (rememberQuit) rememberCloseBehavior("quit"); });
   window.on("page-title-updated", (event) => event.preventDefault());
@@ -476,7 +535,10 @@ async function openWorkbench() {
     if (answer === 1) event.preventDefault();
     else explicitExit = rememberQuit = false;
   });
-  if (!smokeResult) window.once("ready-to-show", () => window.show());
+  if (!smokeResult) window.once("ready-to-show", () => {
+    if (maximized) window.maximize();
+    window.show();
+  });
   await window.loadURL(origin);
   desktopUpdater.configureSchedule();
   if (smokeResult) await smoke(executable, dataDir);
@@ -547,7 +609,7 @@ app.on("before-quit", (event) => {
 });
 
 if (!app.requestSingleInstanceLock()) {
-  fail(new Error("另一份桌面原型已打开。"));
+  app.exit(0); // The primary instance receives second-instance and restores the existing editor.
 } else {
   app.on("second-instance", showWorkbench);
   app.whenReady().then(openWorkbench).catch(fail);

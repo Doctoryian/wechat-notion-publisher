@@ -51,7 +51,10 @@ module.exports = {
   directories: { output: outDir },
   // The verified preview uses signAndEditExecutable=false with the cached, offline toolchain.
   // Sign the main executable after the packager edits its ASAR-integrity resource.
-  afterPack: ({ appOutDir }) => sign(path.join(appOutDir, exeName + ".exe")),
+  afterPack: async (context) => {
+    await sandboxApp.afterPack?.(context);
+    sign(path.join(context.appOutDir, exeName + ".exe"));
+  },
   win: {
     ...base.win,
     signtoolOptions: { signingHashAlgorithms: ["sha256"], sign: ({ path: file }) => sign(file) },

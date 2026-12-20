@@ -146,7 +146,7 @@ if (Test-Path -LiteralPath (Join-Path $repo 'next-env.d.ts') -PathType Leaf) {
 } else {
     Set-Content -LiteralPath $nextTypes -Encoding Ascii -Value @('/// <reference types="next" />', '/// <reference types="next/image-types/global" />')
 }
-foreach ($name in 'main.cjs', 'desktop-controls.cjs', 'preload.cjs', 'tray-icon.png', 'installed-credentials-smoke.cjs',
+foreach ($name in 'main.cjs', 'desktop-controls.cjs', 'windows-integration.cjs', 'preload.cjs', 'tray-icon.png', 'installed-credentials-smoke.cjs',
          'builder.config.cjs', 'build-network-guard.cjs', 'runtime-inputs.json', 'package.json', 'package-lock.json') {
     Copy-Item -LiteralPath (Join-Path $desktop $name) -Destination $shell
 }
@@ -157,7 +157,8 @@ if ($CandidateVersion) {
     $builder = 'builder.release.config.cjs'
     $buildProfile = 'release-candidate'
     $runtimeMode = 'product'
-    foreach ($name in $builder, 'release-update.cjs', 'update-artifact.cjs', 'windows-signature.cjs') {
+    foreach ($name in $builder, 'release-update.cjs', 'update-artifact.cjs', 'windows-signature.cjs',
+             'installer.nsh', 'installer-guard.cs', 'installer-build.cjs') {
         Copy-Item -LiteralPath (Join-Path $desktop $name) -Destination $shell
     }
     # The public verification key belongs only in the opt-in signing build.
@@ -165,7 +166,7 @@ if ($CandidateVersion) {
     $package.author = 'Doctoryian'
     $package.version = $CandidateVersion
     $package | Add-Member -NotePropertyName workbenchRuntime -NotePropertyValue $runtimeMode
-    $profileConfig = @{schema=1;kind='disabled'}
+    $profileConfig = @{schema=1;kind='notify'}
     if ($ForSigning) {
         $buildProfile = 'github-awaiting-signature'
         $profileConfig = @{schema=1;kind='github';repository=$stage.repository;manifestPublicKey=$env:WORKBENCH_RELEASE_MANIFEST_PUBLIC_KEY}
@@ -279,6 +280,7 @@ $receipt = [ordered]@{
     electron = $pins.electronVersion
     profile = $buildProfile
     runtimeMode = $runtimeMode
+    updatePolicy = if ($CandidateVersion) { $profileConfig.kind } else { 'offline' }
     releaseUpdateEnabled = [bool]$ForSigning
     signed = $false
 }

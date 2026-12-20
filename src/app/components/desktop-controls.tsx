@@ -1,17 +1,25 @@
 "use client";
 
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { Laptop, RefreshCw } from "lucide-react";
+import { usePathname } from "next/navigation";
+import { ExternalLink, FolderOpen, Laptop, RefreshCw, Settings2 } from "lucide-react";
 
 type CloseBehavior = "ask" | "tray" | "quit";
+type MinimizeBehavior = "taskbar" | "tray";
 type DesktopState = {
   version: string;
-  channel: "offline" | "sandbox" | "github";
+  channel: "offline" | "sandbox" | "github" | "notify";
   historyAvailable: boolean;
+  systemAvailable: boolean;
+  loginState: "off" | "on" | "disabled" | "unavailable";
   closeBehavior: CloseBehavior;
-  autoCheck: boolean;
+  minimizeBehavior: MinimizeBehavior;
+  autoCheck: boolean | null;
+  skippedVersion: string | null;
   checkedAt: number | null;
   updateVersion: string | null;
+  updateNotes: string;
+  canInstall: boolean;
   showUpdateNotice: boolean;
   updateStatus: "disabled" | "idle" | "checking" | "current" | "available" | "check-failed" |
     "confirming" | "downloading" | "installing" | "install-failed" | "needs-save";
@@ -23,9 +31,15 @@ type DesktopBridge = {
   check: () => Promise<void>;
   install: (version: string) => Promise<void>;
   later: () => Promise<void>;
+  skip: (version: string | null) => Promise<void>;
   openHistory: () => Promise<void>;
+  openRelease: (version: string) => Promise<void>;
   setAutoCheck: (enabled: boolean) => Promise<void>;
   setCloseBehavior: (behavior: CloseBehavior) => Promise<void>;
+  setMinimizeBehavior: (behavior: MinimizeBehavior) => Promise<void>;
+  setLogin: (enabled: boolean) => Promise<void>;
+  openData: () => Promise<void>;
+  openUninstall: () => Promise<void>;
 };
 
 declare global {
@@ -48,7 +62,7 @@ const statusText: Record<DesktopState["updateStatus"], string> = {
   "needs-save": "请先保存草稿，再安装更新；编辑仍保留。",
 };
 
-const channelLabel = { offline: "本机版", sandbox: "本机隔离更新源", github: "GitHub 正式版" } as const;
+const channelLabel = { offline: "本机版", sandbox: "本机隔离更新源", github: "签名更新", notify: "手动安装版" } as const;
 const busyStatuses = new Set(["checking", "confirming", "downloading", "installing"]);
 const DesktopContext = createContext<{
   state: DesktopState | null;
@@ -92,32 +106,70 @@ export function DesktopControlsProvider({ children }: { children: ReactNode }) {
   </DesktopContext.Provider>;
 }
 
+function NetworkChoice() {
+  const desktop = useContext(DesktopContext);
+  if (!desktop?.bridge) return null;
+  const { bridge, run } = desktop;
+  return <div className="space-y-2" data-testid="desktop-consent">
+    <p className="text-sm font-semibold">自动检查工作台更新？</p>
+    <p className="text-xs leading-5 text-slate-600">开启后，启动时和每 4 小时会向 GitHub 查询公开版本，包括在托盘运行时。不发送稿件或密钥。</p>
+    <div className="flex flex-wrap gap-2">
+      <button type="button" className="studio-button studio-button-small" data-testid="desktop-manual-only"
+        onClick={() => run(() => bridge.setAutoCheck(false))}>仅手动检查</button>
+      <button type="button" className="studio-button studio-button-small studio-button-primary" data-testid="desktop-enable-check"
+        onClick={() => run(() => bridge.setAutoCheck(true))}>开启自动检查</button>
+    </div>
+  </div>;
+}
+
+function ReleaseAction() {
+  const desktop = useContext(DesktopContext);
+  if (!desktop?.bridge || !desktop.state?.updateVersion) return null;
+  const { state, bridge, run } = desktop;
+  const version = state.updateVersion;
+  if (!version) return null;
+  const busy = busyStatuses.has(state.updateStatus);
+  const button = "studio-button studio-button-small studio-button-primary";
+  return state.canInstall
+    ? <button type="button" className={button} data-testid="desktop-install-update" disabled={busy}
+        onClick={() => run(() => bridge.install(version))}>下载并安装 v{version}</button>
+    : <button type="button" className={button} data-testid="desktop-open-release" disabled={busy}
+        onClick={() => run(() => bridge.openRelease(version))}>前往 GitHub 下载 <ExternalLink size={13} aria-hidden="true" /></button>;
+}
+
 function DesktopUpdateNotice() {
   const desktop = useContext(DesktopContext);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const version = desktop?.state?.updateVersion;
-  if (!desktop?.bridge || !desktop.state?.showUpdateNotice || !version) return null;
+  const path = usePathname();
+  if (!desktop?.bridge || !desktop.state || path === "/settings") return null;
   const { state, bridge, run, error } = desktop;
+  const version = state.updateVersion;
+  const consent = path === "/" && state.autoCheck === null && state.updateStatus !== "disabled";
   const reviewing = expanded === version;
   const busy = busyStatuses.has(state.updateStatus);
-  return <aside aria-label="桌面更新提醒" data-testid="desktop-update-notice"
-    className="fixed inset-x-3 bottom-3 z-40 sm:inset-x-auto sm:right-4 sm:w-96">
-    <div className="studio-note flex-wrap shadow-lg" data-tone="success">
-      <div className="w-full" role="status">
-        <strong>新版 v{version} 可用</strong>
-        {reviewing && <p>{statusText[state.updateStatus]} 不会未经确认自动安装。</p>}
-      </div>
-      <div className="flex flex-wrap gap-2">
-        {reviewing
-          ? <button type="button" className="studio-button studio-button-small studio-button-primary"
-              disabled={busy} onClick={() => run(() => bridge.install(version))}>下载并安装</button>
-          : <button type="button" className="studio-button studio-button-small"
-              onClick={() => setExpanded(version)}>查看更新</button>}
-        <button type="button" className="studio-button studio-button-small"
-          disabled={busy} onClick={() => run(bridge.later)}>稍后</button>
-      </div>
-      {error && <p role="alert" className="w-full">{error}</p>}
+  const panel = "studio fixed inset-x-3 bottom-3 z-40 max-h-[75vh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 shadow-lg sm:inset-x-auto sm:right-4 sm:w-96";
+  if (!state.showUpdateNotice || !version) {
+    if (!consent) return null;
+    return <aside aria-label="更新检查偏好" className={panel}>
+      <NetworkChoice />
+      {error && <p role="alert" className="mt-2 text-sm text-red-700">{error}</p>}
+    </aside>;
+  }
+  return <aside aria-label="桌面更新提醒" data-testid="desktop-update-notice" className={panel}>
+    <p role="status" className="text-sm font-semibold">工作台 v{version} 可用</p>
+    {reviewing && <div className="mt-2 space-y-2 text-xs leading-5 text-slate-600">
+      <p>{state.canInstall ? statusText[state.updateStatus] + " 安装前会再次确认。" : "此版本未签名，请在官方发行页核对说明后手动安装。"}</p>
+      {state.updateNotes && <p className="max-h-36 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{state.updateNotes}</p>}
+    </div>}
+    <div className="mt-3 flex flex-wrap gap-2">
+      {reviewing ? <ReleaseAction /> : <button type="button" className="studio-button studio-button-small studio-button-primary"
+        onClick={() => setExpanded(version)}>查看更新</button>}
+      <button type="button" className="studio-button studio-button-small"
+        disabled={busy} onClick={() => run(bridge.later)}>稍后</button>
+      <button type="button" className="studio-button studio-button-small studio-button-ghost"
+        disabled={busy} onClick={() => run(() => bridge.skip(version))}>跳过此版本</button>
     </div>
+    {error && <p role="alert" className="mt-2 text-sm text-red-700">{error}</p>}
   </aside>;
 }
 
@@ -129,60 +181,117 @@ export function DesktopSettings() {
   const busy = busyStatuses.has(state.updateStatus);
   const enabled = state.updateStatus !== "disabled";
   const version = state.updateVersion;
-
-  return <div className="mb-4 space-y-3" data-testid="desktop-settings">
-    <section className="settings-card" aria-labelledby="desktop-general-title">
-      <div className="settings-card-head">
-        <span className="settings-card-icon"><Laptop size={21} aria-hidden="true" /></span>
-        <div><h2 id="desktop-general-title">通用</h2><p>关闭方式只记在本机，随时可改。</p></div>
-      </div>
-      <div className="p-4">
-        <label htmlFor="desktop-close-behavior" className="block font-medium">关闭窗口时</label>
-        <select id="desktop-close-behavior" className="studio-control mt-2 w-full max-w-xs"
-          value={state.closeBehavior} onChange={(event) => {
-            const selection = event.target.value as CloseBehavior;
-            run(() => bridge.setCloseBehavior(selection));
-          }}>
-          <option value="ask">每次询问</option>
-          <option value="tray">最小化到托盘</option>
-          <option value="quit">退出程序</option>
-        </select>
-        <p className="mt-2 text-sm">缩到托盘时，双击托盘图标返回当前稿件；右键可退出程序。</p>
-      </div>
-    </section>
-
-    <section className="settings-card" aria-labelledby="desktop-about-title" id="desktop-about">
-      <div className="settings-card-head">
-        <span className="settings-card-icon"><RefreshCw size={21} aria-hidden="true" /></span>
-        <div><h2 id="desktop-about-title">关于与更新</h2><p>公众号写作工作台 · {channelLabel[state.channel]}</p></div>
-      </div>
-      <div className="space-y-3 p-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="studio-badge" data-testid="desktop-current-version">当前版本 v{state.version}</span>
-          <button type="button" className="studio-button studio-button-small" data-testid="desktop-check-update"
-            disabled={!enabled || busy} onClick={() => run(bridge.check)}>检查更新</button>
-          <button type="button" className="studio-button studio-button-small"
-            disabled={!state.historyAvailable} onClick={() => run(bridge.openHistory)}>
-            {!enabled && state.historyAvailable ? "查看 GitHub 发行页" : "更新记录"}
-          </button>
-          {version && <button type="button" className="studio-button studio-button-small studio-button-primary"
-            data-testid="desktop-install-update" disabled={busy}
-            onClick={() => run(() => bridge.install(version))}>下载并安装 v{version}</button>}
+  const skipped = state.skippedVersion;
+  const untrusted = state.channel === "notify";
+  return <div className="mb-4" data-testid="desktop-settings">
+    <div className="settings-grid">
+      <section className="settings-card min-w-0 self-stretch" aria-labelledby="desktop-general-title">
+        <div className="settings-card-head">
+          <span className="settings-card-icon"><Laptop size={21} aria-hidden="true" /></span>
+          <div><h2 id="desktop-general-title">通用</h2><p>自动记住窗口大小、位置和以下选择。</p></div>
         </div>
-        <p role="status" data-testid="desktop-update-status" data-status={state.updateStatus} className="text-sm">
-          {!enabled && state.historyAvailable
-            ? "此版本未签名，不会自动检查或安装更新。请前往 GitHub 核对版本并手动下载安装。"
-            : statusText[state.updateStatus]} {state.checkedAt ? `上次成功检查：${new Date(state.checkedAt).toLocaleString("zh-CN")}` : ""}
-        </p>
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" data-testid="desktop-auto-check" disabled={!enabled} checked={enabled && state.autoCheck}
-            onChange={(event) => {
-              const checked = event.target.checked;
-              run(() => bridge.setAutoCheck(checked));
-            }} /> 自动检查更新（启动后和运行期间，包括缩到托盘时）
-        </label>
-        {error && <p className="studio-note" role="alert" data-tone="danger">{error}</p>}
-      </div>
-    </section>
+        <div className="space-y-3 p-4 text-sm">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="min-w-0 font-medium">关闭窗口时
+              <select id="desktop-close-behavior" className="studio-control mt-1.5" value={state.closeBehavior}
+                onChange={(event) => {
+                  const selection = event.target.value as CloseBehavior;
+                  run(() => bridge.setCloseBehavior(selection));
+                }}>
+                <option value="ask">每次询问</option>
+                <option value="tray">最小化到托盘</option>
+                <option value="quit">退出程序</option>
+              </select>
+            </label>
+            <label className="min-w-0 font-medium">最小化窗口时
+              <select id="desktop-minimize-behavior" className="studio-control mt-1.5" value={state.minimizeBehavior}
+                onChange={(event) => {
+                  const selection = event.target.value as MinimizeBehavior;
+                  run(() => bridge.setMinimizeBehavior(selection));
+                }}>
+                <option value="taskbar">保留在任务栏</option>
+                <option value="tray">最小化到托盘</option>
+              </select>
+            </label>
+          </div>
+          <p className="text-xs leading-5 text-slate-600">双击托盘图标返回当前稿件，右键可退出程序。</p>
+          {state.systemAvailable && <>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" className="size-4 accent-emerald-700" data-testid="desktop-login"
+                disabled={state.loginState === "unavailable"} checked={state.loginState === "on"}
+                onChange={(event) => {
+                  const checked = event.target.checked;
+                  run(() => bridge.setLogin(checked));
+                }} /> 登录 Windows 时启动工作台
+            </label>
+            {state.loginState === "disabled" && <p className="text-xs text-amber-800">Windows 已禁用此启动项。重新勾选可启用。</p>}
+            {state.loginState === "unavailable" && <p className="text-xs text-amber-800">无法读取启动项，请在 Windows 设置中查看。</p>}
+            <div className="flex flex-wrap gap-2 border-t border-slate-100 pt-3">
+              <button type="button" className="studio-button studio-button-small" data-testid="desktop-open-data" onClick={() => run(bridge.openData)}>
+                <FolderOpen size={14} aria-hidden="true" /> 打开数据目录</button>
+              <button type="button" className="studio-button studio-button-small" data-testid="desktop-uninstall" onClick={() => run(bridge.openUninstall)}>
+                <Settings2 size={14} aria-hidden="true" /> Windows 卸载设置</button>
+            </div>
+            <p className="text-xs leading-5 text-slate-600">卸载前请完全退出。稿件、图片和加密凭据将保留在本机。</p>
+          </>}
+        </div>
+      </section>
+      <section className="settings-card min-w-0 self-stretch" aria-labelledby="desktop-about-title" id="desktop-about">
+        <div className="settings-card-head">
+          <span className="settings-card-icon"><RefreshCw size={20} aria-hidden="true" className={state.updateStatus === "checking" ? "animate-spin" : ""} /></span>
+          <div className="min-w-0 flex-1"><h2 id="desktop-about-title">关于与更新</h2><p>公众号写作工作台 · {channelLabel[state.channel]}</p></div>
+          <span className="studio-badge self-center" data-testid="desktop-current-version">当前版本 v{state.version}</span>
+        </div>
+        <div className="space-y-3 p-4 text-sm">
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="studio-button studio-button-small" data-testid="desktop-check-update"
+              disabled={!enabled || busy} onClick={() => run(bridge.check)}>
+              {state.updateStatus === "check-failed" ? "重新检查" : state.updateStatus === "checking" ? "正在检查…" : "检查更新"}</button>
+            {state.historyAvailable && <button type="button" className="studio-button studio-button-small"
+              onClick={() => run(bridge.openHistory)}>更新记录 <ExternalLink size={13} aria-hidden="true" /></button>}
+          </div>
+          <p role="status" data-testid="desktop-update-status" data-status={state.updateStatus} className="text-sm">
+            {state.updateStatus === "available" && version ? "发现新版 v" + version : statusText[state.updateStatus]}
+            {state.checkedAt && <span className="mt-1 block text-xs text-slate-600">上次成功检查：{new Date(state.checkedAt).toLocaleString("zh-CN")}</span>}
+          </p>
+          {version && <div className="space-y-2">
+            {state.updateNotes && <details className="rounded-lg bg-slate-50 px-3 py-2 text-sm">
+              <summary className="cursor-pointer font-medium">v{version} 更新说明</summary>
+              <p className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap text-xs leading-5 text-slate-700 [overflow-wrap:anywhere]"
+                data-testid="desktop-release-notes">{state.updateNotes}</p>
+            </details>}
+            <div className="flex flex-wrap gap-2">
+              <ReleaseAction />
+              {state.showUpdateNotice && <button type="button" className="studio-button studio-button-small" disabled={busy} onClick={() => run(bridge.later)}>稍后</button>}
+              {skipped !== version && <button type="button" className="studio-button studio-button-small" data-testid="desktop-skip-update"
+                disabled={busy} onClick={() => run(() => bridge.skip(version))}>跳过此版本</button>}
+            </div>
+          </div>}
+          {skipped && <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            已跳过 v{skipped} 的提醒
+            <button type="button" className="studio-button studio-button-small" data-testid="desktop-unskip-update"
+              disabled={busy} onClick={() => run(() => bridge.skip(null))}>恢复提醒</button>
+          </div>}
+          {(untrusted || (!enabled && state.historyAvailable)) && <p className="text-xs leading-5 text-slate-600">
+            此版本未签名。请前往 GitHub 核对版本并手动下载安装，工作台不会自动下载或运行安装包。
+          </p>}
+          {enabled && <div className="border-t border-slate-100 pt-3">
+            {state.autoCheck === null ? <NetworkChoice /> : <>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" className="size-4 accent-emerald-700" data-testid="desktop-auto-check" checked={state.autoCheck}
+                  onChange={(event) => {
+                    const checked = event.target.checked;
+                    run(() => bridge.setAutoCheck(checked));
+                  }} /> 自动检查更新
+              </label>
+              <p className="mt-1 text-xs leading-5 text-slate-600">
+                {state.autoCheck ? "启动后及每 4 小时检查一次，在托盘运行时也会提醒。" : "仅在点击检查时查询版本。"}
+              </p>
+            </>}
+          </div>}
+        </div>
+      </section>
+    </div>
+    {error && <p className="studio-note mt-3" role="alert" data-tone="danger">{error}</p>}
   </div>;
 }

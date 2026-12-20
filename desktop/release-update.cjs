@@ -49,6 +49,9 @@ function repositoryId(value) {
 function readReleasePolicy(profile, username) {
   const sandbox = profile?.kind === "windows-sandbox";
   if (profile?.schema === 1 && profile.kind === "disabled" && hasKeys(profile, ["schema", "kind"])) return null;
+  if (profile?.schema === 1 && profile.kind === "notify" && hasKeys(profile, ["schema", "kind"])) {
+    return Object.freeze({ notifyOnly: true });
+  }
   if (sandbox && (process.platform !== "win32" || username !== "WDAGUtilityAccount")) {
     throw new Error("本机升级测试包只允许在 Windows 沙盒内运行。");
   }
@@ -144,11 +147,63 @@ async function getAsset(policy, route, timeout, request, manifest = false) {
   throw new Error("更新下载重定向次数超限。");
 }
 
+function releasePage(version) {
+  if (!releaseVersion(version)) throw new Error("发行版本无效。");
+  return github + "/" + releaseProduct.repository + "/releases/tag/v" + version;
+}
+
+function isNewer(version, installed) {
+  return version.map((part, i) => part - installed[i]).find((diff) => diff !== 0) > 0;
+}
+
+// Metadata is untrusted. Never pass a response URL, HTML or an installer capability to the window.
+function createNotificationReader(request) {
+  const api = "https://api.github.com/repos/" + releaseProduct.repository + "/releases/latest";
+  return Object.freeze({
+    canInstall: false,
+    async check(installedVersion) {
+      const installed = releaseVersion(installedVersion);
+      if (!installed) throw new Error("当前版本不在正式更新版本范围。");
+      const response = await request(api, {
+        headers: { Accept: "application/vnd.github+json", "User-Agent": releaseProduct.executableName },
+        credentials: "omit", redirect: "error", signal: AbortSignal.timeout(8000), cache: "no-store",
+      });
+      if (response.status !== 200 || !response.body) {
+        await response.body?.cancel();
+        throw new Error("暂时无法读取公开发行信息。");
+      }
+      const chunks = [];
+      let size = 0;
+      for await (const bytes of response.body) {
+        size += bytes.length;
+        if (size > 256 * 1024) throw new Error("发行信息过大。");
+        chunks.push(bytes);
+      }
+      const info = parseJson(Buffer.concat(chunks));
+      const version = typeof info?.tag_name === "string" && info.tag_name.startsWith("v") ? info.tag_name.slice(1) : "";
+      const parts = releaseVersion(version);
+      const name = fileName(version);
+      const download = github + "/" + releaseProduct.repository + "/releases/download/v" + version + "/" + name;
+      if (!parts || info.draft !== false || info.prerelease !== false || info.html_url !== releasePage(version) ||
+          !Array.isArray(info.assets) || !info.assets.some((asset) => asset?.name === name && asset.state === "uploaded" &&
+            asset.browser_download_url === download && Number.isSafeInteger(asset.size) && asset.size > 0 && asset.size <= maxInstallerSize)) {
+        throw new Error("公开发行信息不完整或与本产品不符。");
+      }
+      if (!isNewer(parts, installed)) return null;
+      const text = typeof info.body === "string" ? info.body.replace(/\r\n?/g, "\n")
+        .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim() : "";
+      const notes = text.length > 1200 ? text.slice(0, 1199).replace(/[\ud800-\udbff]$/, "") + "…" : text;
+      return Object.freeze({ version, notes });
+    },
+  });
+}
+
 function createReleaseUpdater(profile, username, {
   request = fetch, verifyExecutable = nativeVerify, runInstaller = nativeInstaller,
 } = {}) {
   const policy = readReleasePolicy(profile, username);
   if (!policy) return null;
+  if (policy.notifyOnly) return createNotificationReader(request);
   const releases = "/" + policy.repository + "/releases/";
   const candidates = new WeakSet();
   const stagedUpdates = new WeakSet();
@@ -161,6 +216,7 @@ function createReleaseUpdater(profile, username, {
   }
   return Object.freeze({
     sandbox: policy.sandbox,
+    canInstall: true,
     origin: policy.origin,
     async check(installedVersion) {
       const installed = releaseVersion(installedVersion);
@@ -175,8 +231,7 @@ function createReleaseUpdater(profile, username, {
       }
       const candidate = verifyReleaseManifest(policy, Buffer.concat(chunks));
       const version = releaseVersion(candidate.version);
-      const difference = version.map((part, index) => part - installed[index]).find((part) => part !== 0);
-      if (!difference || difference < 0) return null;
+      if (!isNewer(version, installed)) return null;
       candidates.add(candidate);
       return candidate;
     },
@@ -190,7 +245,7 @@ function createReleaseUpdater(profile, username, {
     async launch(staged) {
       if (!stagedUpdates.has(staged)) throw new Error("安装包未通过下载验签。");
       await verify(staged.file, staged.candidate);
-      await runInstaller(staged.file);
+      await runInstaller(staged.file, { restart: !policy.sandbox });
     },
     async discard(staged) {
       if (stagedUpdates.delete(staged)) await removeStagedArtifact(staged.file);
@@ -198,5 +253,5 @@ function createReleaseUpdater(profile, username, {
   });
 }
 
-module.exports = { releaseProduct, manifestFile, manifestLimit, fileName, releaseVersion,
+module.exports = { releaseProduct, manifestFile, manifestLimit, fileName, releaseVersion, releasePage,
   readReleasePolicy, verifyReleaseManifest, createReleaseUpdater };

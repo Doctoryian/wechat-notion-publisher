@@ -94,7 +94,7 @@ test("only the staged product may embed GitHub; neither product build includes s
       require.resolve("./builder.release.config.cjs")], { encoding: "utf8", windowsHide: true,
       env: { SystemRoot: process.env.SystemRoot, WX_RELEASE_STAGE_KEY_SHA256: keyHash } });
   }
-  for (const result of [load(profile, approved), load({ schema: 1, kind: "disabled" })]) {
+  for (const result of [load(profile, approved), load({ schema: 1, kind: "disabled" }), load({ schema: 1, kind: "notify" })]) {
     assert.equal(result.status, 0, result.stderr);
     const config = JSON.parse(result.stdout);
     assert.equal(config.publish, null);
@@ -105,6 +105,7 @@ test("only the staged product may embed GitHub; neither product build includes s
     assert.ok(!config.files.some((name) => /smoke|r1-|preflight/.test(name)));
   }
   for (const result of [load(profile), load(profile, "c".repeat(64)), load(profile, approved, false),
+    load({ schema: 1, kind: "notify" }, undefined, false), load({ schema: 1, kind: "notify", repository }),
     load({ ...profile, repository: repository + "-releases" }, approved)]) {
     assert.equal(result.status, 1);
     assert.match(result.stderr, /配置|仓|staging|product/i);

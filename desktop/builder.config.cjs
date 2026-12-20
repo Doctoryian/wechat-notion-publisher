@@ -10,7 +10,7 @@ module.exports = {
   electronDist: path.join(root, "downloads"),
   directories: { output: path.join(root, "dist") },
   asar: true,
-  files: ["main.cjs", "desktop-controls.cjs", "preload.cjs", "tray-icon.png", "installed-credentials-smoke.cjs", "package.json"],
+  files: ["main.cjs", "desktop-controls.cjs", "windows-integration.cjs", "preload.cjs", "tray-icon.png", "installed-credentials-smoke.cjs", "package.json"],
   npmRebuild: false,
   extraResources: [
     { from: path.join(root, "payload", "workbench"), to: "workbench", filter: ["**/*"] },

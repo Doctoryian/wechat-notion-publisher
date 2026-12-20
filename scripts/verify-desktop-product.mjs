@@ -7,6 +7,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { CdpClient, buildCleanIsolatedEnv, findChromeBinary, getFreePort, startMockPlatformServer } from "./verify-a1-browser.mjs";
+import { verifyDesktopUi } from "./verify-desktop-ui.mjs";
 
 const managedHeader = "x-workbench-preview-session";
 const guard = fileURLToPath(new URL("../desktop/build-network-guard.cjs", import.meta.url));
@@ -58,7 +59,7 @@ function isolatedEnv(dir, overrides) {
   });
 }
 
-async function verifyManualDraftRead({ origin, managed, dir, mock }) {
+async function verifyManualDraftRead({ origin, managed, dir, mock, resources }) {
   const port = await getFreePort();
   // Keep Windows known-folder resolution intact; Chrome uses it to distinguish this fresh profile from the default.
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "wx-product-cdp-"));
@@ -97,6 +98,8 @@ async function verifyManualDraftRead({ origin, managed, dir, mock }) {
     await cdp.goto(origin + "/settings");
     await cdp.waitFor("document.body.innerText.includes('合成公众号')", 12000, "桌面连接设置加载");
     assert.equal(await cdp.evalJs("document.body.innerText.includes('OpenCode / 本地脚本 API')"), false);
+    assert.equal(await cdp.evalJs("Boolean(document.querySelector('[data-testid=desktop-settings]') || window.workbenchDesktop)"), false);
+    await verifyDesktopUi({ cdp, dir, resources, origin });
     if (interceptError) throw interceptError;
     assert.equal(blocked, 0, "browser must not issue non-loopback requests");
   } finally {
@@ -150,6 +153,8 @@ async function main() {
   }
   const work = fs.realpathSync(input);
   const resources = path.join(work, "dist", "win-unpacked", "resources");
+  const inventory = () => fs.readdirSync(resources, { recursive: true }).sort();
+  const before = inventory();
   const service = path.join(resources, "workbench");
   const node = path.join(resources, "node", "node.exe");
   assert.ok(fs.statSync(path.join(service, "server.js")).isFile() && fs.statSync(node).isFile());
@@ -200,7 +205,7 @@ async function main() {
       passed("synthetic settings saved without secret echo or provider calls");
 
       assert.equal((await http("/api/wechat/drafts?accountId=" + account.id, { headers: managed })).status, 403);
-      await verifyManualDraftRead({ origin, managed, dir, mock });
+      await verifyManualDraftRead({ origin, managed, dir, mock, resources });
       passed("real browser: WeChat loads only on refresh, script controls hidden");
 
       const listing = await json(await post("/api/notion", { action: "list_database", sourceId: source.id }), 200);
@@ -240,6 +245,8 @@ async function main() {
       assert.deepEqual(writes(), [1, 1, 1]);
       passed("zero writes before confirmation, one draft/writeback after, replays do not write");
     });
+    assert.deepEqual(inventory(), before, "desktop usage must not add caches inside the installation");
+    passed("program file inventory unchanged after runtime and browser lifecycle");
     const report = { status: "passed", checks, simulated: true, providerCounts: mock.stats };
     fs.writeFileSync(path.join(dir, "product-result.json"), JSON.stringify(report, null, 2), { flag: "wx" });
     console.log(JSON.stringify(report));

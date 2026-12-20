@@ -11,6 +11,8 @@ test("only explicit product packaging selects the product runtime", () => {
   assert.equal(readDesktopRuntime({}), "preview");
   assert.equal(readDesktopRuntime({ workbenchRelease: { kind: "windows-sandbox" } }), "preview");
   assert.equal(readDesktopRuntime({ workbenchRuntime: "product", workbenchRelease: { kind: "disabled" } }), "product");
+  assert.equal(readDesktopRuntime({ workbenchRuntime: "product", workbenchRelease: { kind: "notify" } }), "product");
+  assert.throws(() => readDesktopRuntime({ workbenchRelease: { kind: "notify" } }));
   assert.throws(() => readDesktopRuntime({ workbenchRuntime: "product" }));
   assert.throws(() => readDesktopRuntime({ workbenchRuntime: "preview", workbenchRelease: { kind: "disabled" } }));
   assert.throws(() => readDesktopRuntime({ workbenchRuntime: "product", workbenchRelease: { kind: "windows-sandbox" } }));
@@ -24,21 +26,44 @@ test("close and automatic-check choices persist locally, invalid choices are not
   });
   const warnings = [];
   const preferences = createDesktopPreferences(dir, (error) => warnings.push(error));
-  assert.deepEqual(preferences.get(), { closeBehavior: "ask", autoCheck: true });
+  const defaults = { closeBehavior: "ask", minimizeBehavior: "taskbar", autoCheck: null, skippedVersion: null, windowState: null };
+  assert.deepEqual(preferences.get(), defaults);
   preferences.set("closeBehavior", "tray");
+  preferences.set("minimizeBehavior", "tray");
+  preferences.set("skippedVersion", "1.2.3");
   preferences.set("autoCheck", false);
+  assert.throws(() => preferences.set("minimizeBehavior", "quit"));
+  assert.throws(() => preferences.set("skippedVersion", "../../bad"));
+  assert.throws(() => preferences.set("windowState", { x: Infinity }));
   assert.throws(() => preferences.set("closeBehavior", "minimize"));
   assert.throws(() => preferences.set("autoCheck", "true"));
   assert.throws(() => preferences.set("apiKey", "not a desktop preference"));
   assert.deepEqual(createDesktopPreferences(dir, (error) => warnings.push(error)).get(), {
-    closeBehavior: "tray", autoCheck: false,
+    ...defaults, closeBehavior: "tray", minimizeBehavior: "tray", autoCheck: false, skippedVersion: "1.2.3",
   });
   const [file] = fs.readdirSync(dir);
   fs.writeFileSync(path.join(dir, file), "{ broken json");
-  assert.deepEqual(createDesktopPreferences(dir, (error) => warnings.push(error)).get(), {
-    closeBehavior: "ask", autoCheck: true,
-  });
+  assert.deepEqual(createDesktopPreferences(dir, (error) => warnings.push(error)).get(), defaults);
   assert.equal(warnings.length, 1);
+});
+
+test("legacy opt-out survives; legacy default true and invalid settings never authorize a network timer", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wx-prefs-migrate-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "desktop-preferences.json");
+  for (const autoCheck of [true, false]) {
+    const old = JSON.stringify({ schema: 1, closeBehavior: "quit", autoCheck });
+    fs.writeFileSync(file, old);
+    const prefs = createDesktopPreferences(dir, assert.fail);
+    assert.equal(prefs.get().autoCheck, autoCheck ? null : false);
+    assert.equal(prefs.get().closeBehavior, "quit");
+    assert.equal(fs.readFileSync(file, "utf8"), old);
+    prefs.set("minimizeBehavior", "tray");
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).schema, 2);
+    assert.equal(createDesktopPreferences(dir, assert.fail).get().autoCheck, autoCheck ? null : false);
+    prefs.set("autoCheck", true);
+    assert.equal(createDesktopPreferences(dir, assert.fail).get().autoCheck, true);
+  }
 });
 
 test("only the top frame of the owned loopback window may send desktop commands", () => {
@@ -66,6 +91,7 @@ function testRig(check = async () => newer) {
   const controls = createDesktopUpdater({
     version: "0.1.0",
     updater: {
+      canInstall: true,
       check: async () => { calls.checks++; return check(); },
       download: async (candidate) => { calls.downloads++; assert.equal(candidate, newer); return { file: "fixture" }; },
     },
@@ -162,4 +188,36 @@ test("failed checks are not reported as current and do not keep an installable c
   assert.equal(controls.snapshot().updateVersion, null);
   await assert.rejects(controls.install("0.1.1"), /版本/);
   assert.equal(calls.downloads, 0);
+});
+
+test("read-only updates support manual checks, persistent skip, undo and new versions, never download", async () => {
+  let current = "1.2.3", skipped = null, calls = 0;
+  const fail = () => assert.fail("notification cannot trigger an installer or a timer without consent");
+  const init = () => createDesktopUpdater({
+    version: "0.3.0", updater: { canInstall: false, check: async () => { calls++; return { version: current, notes: "新说明" }; }, download: fail },
+    getAutoCheck: () => null, getSkippedVersion: () => skipped, saveSkippedVersion: (value) => { skipped = value; },
+    onChange() {}, onError: assert.fail, confirm: fail, queue: fail, discard: fail, schedule: fail,
+  });
+  let controls = init();
+  controls.configureSchedule();
+  assert.equal(calls, 0);
+  await controls.check();
+  assert.equal(controls.snapshot().updateNotes, "新说明");
+  assert.equal(controls.snapshot().canInstall, false);
+  await assert.rejects(controls.install("1.2.3"), /手动/);
+  assert.throws(() => controls.skip("2.0.0"), /版本/);
+  controls.skip("1.2.3");
+  assert.equal(controls.snapshot().showUpdateNotice, false);
+  controls.dispose();
+  controls = init();
+  await controls.check();
+  assert.equal(controls.snapshot().showUpdateNotice, false);
+  assert.equal(controls.snapshot().updateVersion, "1.2.3");
+  controls.skip(null);
+  assert.equal(controls.snapshot().showUpdateNotice, true);
+  controls.skip("1.2.3");
+  current = "1.2.4";
+  await controls.check();
+  assert.equal(controls.snapshot().showUpdateNotice, true);
+  assert.equal(calls, 3);
 });
