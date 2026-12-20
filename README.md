@@ -4,14 +4,14 @@
 
 > **仅建草稿，不群发。** 凭据使用 Windows DPAPI 在本机加密保存。使用外部功能时，工作台会向你配置的相应服务发送所需的认证信息和内容。纯本地写稿无需配置账号。
 
-## Windows 桌面版 · v0.3.0 本机候选（尚未发布）
+## Windows 桌面版 · v0.3.0 已发布（未签名）
 
-**当前候选不是 GitHub 上的安装包。** 下列操作说明适用于 v0.3.0 Windows x64 完整版。真实 Windows 安装、升级、卸载和重装仍须通过隔离验收，完成前不要覆盖日常写作环境。
+从 [GitHub Releases v0.3.0](https://github.com/Doctoryian/wechat-notion-publisher/releases/tag/v0.3.0) 下载 `WechatNotionWorkbench-0.3.0-x64-Setup.exe` 与 `SHA256.txt`。这是未签名的 Windows x64 安装包；安装包已通过禁网 Windows Sandbox 生命周期验收，但首次安装仍建议先备份日常写作数据。
 
 ### 首次安装与升级
 
 1. 使用同一 Windows 账户。升级前保存稿件，选择「工作台 → 退出程序」或右键托盘图标退出；关闭窗口不一定退出。将 `%LOCALAPPDATA%\WechatNotionWorkbench\data` 整个目录备份到私密位置。密钥使用当前用户的 DPAPI 加密，不要把复制目录当成跨账号迁移。
-2. 核对来源、版本和对应的 `SHA256.txt`，再运行 `WechatNotionWorkbench-0.3.0-x64-Setup.exe`。未签名包不提供发布者身份保证；系统拦截时不要关闭安全保护。
+2. 核对 GitHub 发行页、版本和对应的 `SHA256.txt`，再运行 `WechatNotionWorkbench-0.3.0-x64-Setup.exe`。未签名包不提供发布者身份保证；系统拦截时不要关闭安全保护。
 3. 首次安装默认在当前用户的程序目录（通常为 `%LOCALAPPDATA%\Programs\wechat-notion-workbench`）。可点「浏览…」选择本机固定磁盘的可写位置，向导会补齐专用子目录 `wechat-notion-workbench`。完整路径最多 115 个字符，目录须为空或不存在。不要选网络盘、目录链接、系统目录、数据目录或放有个人文件的目录。建议安装盘和系统临时盘各预留至少 2 GiB。
 4. 从 v0.2.1 升级会沿用原位置，不能通过升级搬移程序。不要手动移动安装目录。若提示仍在运行或文件不符，请先退出，核实原路径、额外文件和备份，勿直接删除目录。v0.2.0 不在本次直接升级范围。
 
@@ -180,7 +180,7 @@ node scripts/verify-desktop-product.mjs "<STAGING>"
 powershell.exe -NoProfile -File scripts/verify-release-r1.ps1 -BaselineRun "<构建 ID>" -PreviousInstaller "<v0.2.1 安装包完整路径>" -PrepareOnly
 ```
 
-在支持 Windows 沙盒、没有其他沙盒运行且系统盘至少空闲 5 GiB（建议 8 GiB）时，去掉 `-PrepareOnly` 才会启动禁网沙盒。脚本只映射只读输入和独立结果目录，测试静默安装、v0.2.1 原位升级、运行中和异常目录拒绝、中文空格路径重装、同版覆盖与卸载，并回读合成稿件、图片、偏好和 DPAPI。结果在 `out/release-lifecycle`。准备成功不等于安装成功；向导的「浏览」、取消、跨盘与大字体仍需交互手测。此检查不替代签名更新验收。
+在支持 Windows 沙盒、没有其他沙盒运行且系统盘至少空闲 5 GiB（建议 8 GiB）时，去掉 `-PrepareOnly` 才会启动禁网沙盒。脚本只映射只读输入和独立结果目录，已实测通过：访客隔离、v0.2.1 默认安装与合成稿件/图片/DPAPI 写入、原位升级保留数据与偏好、运行中拒绝升级、异常目录拒绝、中文空格路径重装、同版静默重装与卸载保留数据，共 **7/7**。最近一次结果为 `exit 0`，记录在 `out/release-lifecycle`（不提交仓库）。向导的「浏览」、取消、跨盘与大字体仍需交互手测；此检查不替代签名更新验收。
 
 不传版本号时生成隔离预览包，不能用于升级。产物位于 `out/desktop-builds`，打包命令不会上传文件。`desktop:release:stage`、`plan`、`prepare` 和 `check` 是单独的签名发行工具。只有受信的签名发行通道才可在用户确认、清单与安装包验签通过且未保存稿件不阻塞时运行安装器。
 
