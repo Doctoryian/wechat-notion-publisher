@@ -28,6 +28,15 @@ module.exports = {
   appId: releaseProduct.appId,
   productName: releaseProduct.productName,
   executableName: releaseProduct.executableName,
+  extraMetadata: { description: releaseProduct.productName },
+  // The R2 fixture signs in afterPack. Editing its PE afterwards would invalidate that signature.
+  // Normal builds embed the same resource in the EXE and both NSIS executables, without signing.
+  win: policy?.sandbox ? base.win : {
+    ...base.win,
+    signAndEditExecutable: true,
+    signExecutable: false,
+    icon: path.join(__dirname, "workbench.ico"),
+  },
   files: [...base.files.filter((name) => name !== "installed-credentials-smoke.cjs"), "release-update.cjs", "update-artifact.cjs", "windows-signature.cjs",
     ...(policy?.sandbox ? ["installed-credentials-smoke.cjs", "r1-installed-smoke.cjs"] : [])],
   afterPack: ({ appOutDir }) => { prepareInstaller(appOutDir); },

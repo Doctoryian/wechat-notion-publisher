@@ -18,16 +18,19 @@ function staging(t) {
   return { dir, app };
 }
 
+function productConfig(kind) {
+  const script = [
+    "Object.assign(require('./package.json'), {name:'wechat-notion-workbench',version:require('../package.json').version,",
+    "workbenchRuntime:'product',workbenchRelease:{schema:1,kind:process.argv[1]}});",
+    "console.log(JSON.stringify(require('./builder.release.config.cjs')));",
+  ].join("");
+  return JSON.parse(execFileSync(process.execPath, ["-e", script, kind], { cwd: __dirname, windowsHide: true }));
+}
+
 test("product uses a Chinese current-user wizard; preview remains a separate single-click install", () => {
   const base = require("./builder.config.cjs");
   assert.equal(base.nsis.oneClick, true);
-  const script = [
-    "Object.assign(require('./package.json'), {name:'wechat-notion-workbench',version:'0.3.0',",
-    "workbenchRuntime:'product',workbenchRelease:{schema:1,kind:'disabled'}});",
-    "const {nsis, appId, files, publish} = require('./builder.release.config.cjs');",
-    "console.log(JSON.stringify({nsis, appId, files, publish}));",
-  ].join("");
-  const config = JSON.parse(execFileSync(process.execPath, ["-e", script], { cwd: __dirname, windowsHide: true }));
+  const config = productConfig("disabled");
   assert.equal(config.appId, "com.wechatnotion.workbench");
   assert.equal(config.nsis.oneClick, false);
   assert.equal(config.nsis.perMachine, false);
@@ -38,6 +41,25 @@ test("product uses a Chinese current-user wizard; preview remains a separate sin
   assert.equal(path.basename(config.nsis.include), "installer.nsh");
   assert.equal(config.publish, null);
   assert.ok(!config.files.some((name) => /guard|smoke|installer\.nsh/.test(name)));
+});
+
+test("the manual product edits Windows resources without signing or introducing a loose uninstall icon", () => {
+  const config = productConfig("notify");
+  const { releaseProduct } = require("./release-update.cjs");
+  assert.equal(config.productName, releaseProduct.productName);
+  assert.equal(config.executableName, releaseProduct.executableName);
+  assert.equal(config.win.signAndEditExecutable, true, "must replace Electron's PE identity");
+  assert.equal(config.win.signExecutable, false);
+  assert.equal(config.extraMetadata.description, releaseProduct.productName);
+  assert.equal(config.nsis.installerIcon, undefined, "NSIS inherits the application icon");
+  assert.equal(config.nsis.uninstallerIcon, undefined, "DisplayIcon must point at the inventoried EXE");
+  assert.equal(require("./builder.config.cjs").win.signAndEditExecutable, false);
+  const { Data } = require("resedit");
+  const icons = Data.IconFile.from(fs.readFileSync(config.win.icon)).icons;
+  const sizes = icons.map(({ data }) => data.width);
+  for (const size of [16, 24, 32, 48, 64, 128, 256]) assert.ok(sizes.includes(size), "missing " + size);
+  const tray = fs.readFileSync(path.join(__dirname, "tray-icon.png"));
+  assert.ok(Buffer.from(icons.find(({ data }) => data.width === 32).data.bin).equals(tray));
 });
 
 test("Windows preflight accepts only a dedicated empty folder or the exact owned inventory", { skip: process.platform !== "win32" }, (t) => {

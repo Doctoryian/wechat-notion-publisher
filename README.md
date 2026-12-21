@@ -4,23 +4,27 @@
 
 > **仅建草稿，不群发。** 凭据使用 Windows DPAPI 在本机加密保存。使用外部功能时，工作台会向你配置的相应服务发送所需的认证信息和内容。纯本地写稿无需配置账号。
 
-## Windows 桌面版 · v0.3.0 已发布（未签名）
+## Windows 桌面版 · v0.3.1 已发布（未签名）
 
-从 [GitHub Releases v0.3.0](https://github.com/Doctoryian/wechat-notion-publisher/releases/tag/v0.3.0) 下载 `WechatNotionWorkbench-0.3.0-x64-Setup.exe` 与 `SHA256.txt`。这是未签名的 Windows x64 安装包；安装包已通过禁网 Windows Sandbox 生命周期验收，但首次安装仍建议先备份日常写作数据。
+从 [GitHub Releases v0.3.1](https://github.com/Doctoryian/wechat-notion-publisher/releases/tag/v0.3.1) 下载 `WechatNotionWorkbench-0.3.1-x64-Setup.exe` 与 `SHA256.txt`。这是未签名的 Windows x64 安装包；安装包已通过禁网 Windows Sandbox 生命周期验收，但首次安装仍建议先备份日常写作数据。
 
 ### 首次安装与升级
 
 1. 使用同一 Windows 账户。升级前保存稿件，选择「工作台 → 退出程序」或右键托盘图标退出；关闭窗口不一定退出。将 `%LOCALAPPDATA%\WechatNotionWorkbench\data` 整个目录备份到私密位置。密钥使用当前用户的 DPAPI 加密，不要把复制目录当成跨账号迁移。
-2. 核对 GitHub 发行页、版本和对应的 `SHA256.txt`，再运行 `WechatNotionWorkbench-0.3.0-x64-Setup.exe`。未签名包不提供发布者身份保证；系统拦截时不要关闭安全保护。
+2. 核对 GitHub 发行页、版本和对应的 `SHA256.txt`，再运行 `WechatNotionWorkbench-0.3.1-x64-Setup.exe`。未签名包不提供发布者身份保证；系统拦截时不要关闭安全保护。
 3. 首次安装默认在当前用户的程序目录（通常为 `%LOCALAPPDATA%\Programs\wechat-notion-workbench`）。可点「浏览…」选择本机固定磁盘的可写位置，向导会补齐专用子目录 `wechat-notion-workbench`。完整路径最多 115 个字符，目录须为空或不存在。不要选网络盘、目录链接、系统目录、数据目录或放有个人文件的目录。建议安装盘和系统临时盘各预留至少 2 GiB。
-4. 从 v0.2.1 升级会沿用原位置，不能通过升级搬移程序。不要手动移动安装目录。若提示仍在运行或文件不符，请先退出，核实原路径、额外文件和备份，勿直接删除目录。v0.2.0 不在本次直接升级范围。
+4. 从 v0.2.1 或 v0.3.0 升级会沿用原位置，不能通过升级搬移程序。不要手动移动安装目录。若提示仍在运行或文件不符，请先退出，核实原路径、额外文件和备份，勿直接删除目录。v0.2.0 不在本次直接升级范围。
 
 ### 日常使用与卸载
 
 - **连接设置 → 通用**：分别决定按「×」时询问、缩到托盘还是退出，以及按「−」时留在任务栏还是缩到托盘。首次关闭可以勾选「记住我的选择」。双击托盘图标或再次启动可返回原窗口。窗口大小、位置和最大化状态会记住；「登录 Windows 时启动工作台」默认关闭。
 - **连接设置 → 关于与更新**：查看版本、更新记录和上次成功检查时间。可只手动检查，或主动开启启动时及每 4 小时的自动检查（含托盘运行期间）。未选择前不自动查询；v0.2.1 隐藏的旧默认值不算同意。检查仅向固定项目查询 GitHub 公开正式版信息，不发送稿件或凭据。
-- **发现新版**：在设置或提示中查看更新说明。「稍后」本次运行不再提示该版本；「跳过此版本」跨重启记住，可点「恢复提醒」。此候选只会打开对应 GitHub 发行页，**不会自动下载或运行安装包**。网络失败可点「重新检查」。
+- **发现新版**：在设置或提示中查看更新说明。「稍后」本次运行不再提示该版本；「跳过此版本」跨重启记住，可点「恢复提醒」。未签名版只会打开对应 GitHub 发行页，**不会自动下载或运行安装包**。网络失败可点「重新检查」。
 - **卸载或换位置**：先用「打开数据目录」定位资料，完全退出后备份。通过「Windows 卸载设置」或系统「已安装的应用」找到 `Wechat Notion Workbench`。卸载按设计移除程序、快捷方式和登录启动项，保留本机稿件、图片、加密凭据和桌面偏好。换位置请卸载后重新安装。卸载不等于清除私人数据。
+
+### 已发布的 v0.3.0（旧版）
+
+v0.3.0 仍可从 [GitHub Releases](https://github.com/Doctoryian/wechat-notion-publisher/releases/tag/v0.3.0) 获取；新安装优先使用 v0.3.1。v0.3.0 与 v0.3.1 均为未签名手动安装包。
 
 ### 已发布的 v0.2.1（旧版）
 
@@ -173,14 +177,17 @@ node scripts/verify-a3-browser.mjs
 npm ci --ignore-scripts
 npm ci --prefix desktop --ignore-scripts
 # 完整工作台，仅支持只读版本提醒；需要本机 .NET Framework 4.x 的 x64 csc.exe
-npm run desktop:package -- -CandidateVersion 0.3.0
-# 用构建输出的 STAGING 绝对路径运行本地模拟验收（Chrome/Edge、实际成品 JS，模拟 Electron、系统操作和平台）
+$version = (Get-Content -LiteralPath .\package.json -Raw | ConvertFrom-Json).version
+npm run desktop:package -- -CandidateVersion $version
+# 回读 Windows 产品名、版本、图标、ASAR 完整性，并运行浏览器模拟验收
 node scripts/verify-desktop-product.mjs "<STAGING>"
 # 仅准备沙盒输入，不运行安装包。构建 ID 是 STAGING 末级目录名。
-powershell.exe -NoProfile -File scripts/verify-release-r1.ps1 -BaselineRun "<构建 ID>" -PreviousInstaller "<v0.2.1 安装包完整路径>" -PrepareOnly
+powershell.exe -NoProfile -File scripts/verify-release-r1.ps1 -BaselineRun "<构建 ID>" -PreviousInstaller "<旧版安装包完整路径>" -PrepareOnly
 ```
 
-在支持 Windows 沙盒、没有其他沙盒运行且系统盘至少空闲 5 GiB（建议 8 GiB）时，去掉 `-PrepareOnly` 才会启动禁网沙盒。脚本只映射只读输入和独立结果目录，已实测通过：访客隔离、v0.2.1 默认安装与合成稿件/图片/DPAPI 写入、原位升级保留数据与偏好、运行中拒绝升级、异常目录拒绝、中文空格路径重装、同版静默重装与卸载保留数据，共 **7/7**。最近一次结果为 `exit 0`，记录在 `out/release-lifecycle`（不提交仓库）。向导的「浏览」、取消、跨盘与大字体仍需交互手测；此检查不替代签名更新验收。
+旧版安装包仅接受已核对 SHA-256 且比候选版旧的 v0.2.1 或 v0.3.0 正式包。分别运行两次可覆盖两代桌面偏好格式。在支持 Windows 沙盒、没有其他沙盒运行且系统盘至少空闲 5 GiB（建议 8 GiB）时，去掉 `-PrepareOnly` 才会启动禁网沙盒。每次只映射只读输入和独立结果目录，结果在 `out/release-lifecycle`（不提交仓库）。
+
+沙盒使用合成稿件、图片与 DPAPI 凭据，检查默认安装、原位升级、快捷方式与卸载图标、运行中和异常目录保护、中文空格路径重装及卸载后数据保留。静默安装不替代向导交互、大字体、跨盘或签名更新验收。
 
 不传版本号时生成隔离预览包，不能用于升级。产物位于 `out/desktop-builds`，打包命令不会上传文件。`desktop:release:stage`、`plan`、`prepare` 和 `check` 是单独的签名发行工具。只有受信的签名发行通道才可在用户确认、清单与安装包验签通过且未保存稿件不阻塞时运行安装器。
 

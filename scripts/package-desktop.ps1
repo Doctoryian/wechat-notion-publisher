@@ -158,7 +158,7 @@ if ($CandidateVersion) {
     $buildProfile = 'release-candidate'
     $runtimeMode = 'product'
     foreach ($name in $builder, 'release-update.cjs', 'update-artifact.cjs', 'windows-signature.cjs',
-             'installer.nsh', 'installer-guard.cs', 'installer-build.cjs') {
+             'installer.nsh', 'installer-guard.cs', 'installer-build.cjs', 'workbench.ico') {
         Copy-Item -LiteralPath (Join-Path $desktop $name) -Destination $shell
     }
     # The public verification key belongs only in the opt-in signing build.

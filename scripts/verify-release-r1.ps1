@@ -109,12 +109,20 @@ $pins=Get-Content -LiteralPath (Join-Path $desktop 'runtime-inputs.json') -Raw -
 # This separate, unsigned test never writes the native PASS marker required by R1/R2.
 if($suite -eq 'lifecycle'){
     $version=(Get-Content -LiteralPath (Join-Path $repo 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
-    $oldHash='011DBEFC0E54AEF1595CA8F2A8319A1BCBB0B29344D45B4ED1BB1065BE633D79'
+    # Identify a known public baseline by its bytes, never by its filename.
+    $published=@{
+        '011DBEFC0E54AEF1595CA8F2A8319A1BCBB0B29344D45B4ED1BB1065BE633D79'='0.2.1'
+        '16E4EA029E49BDC7E46DF0C54FA3E660FC11A0B2748B65C45BBFBDDFC88C625F'='0.3.0'
+    }
+    $oldHash=Get-Sha256 $PreviousInstaller
+    $previousVersion=$published[$oldHash]
     if($version -notmatch '^\d+\.\d+\.\d+$' -or $receipt.version -cne $version -or
        $receipt.installer -cne "WechatNotionWorkbench-$version-x64-Setup.exe" -or
        $receipt.profile -cne 'release-candidate' -or $receipt.runtimeMode -cne 'product' -or
        $receipt.signed -ne $false -or $receipt.releaseUpdateEnabled -ne $false -or $receipt.updatePolicy -cne 'notify' -or
-       (Get-Sha256 $PreviousInstaller) -cne $oldHash){throw 'Expected the public v0.2.1 installer and the current manual candidate.'}
+       !$previousVersion -or [version]$previousVersion -ge [version]$version){
+        throw 'Expected a pinned older public installer and the current manual candidate.'
+    }
     $inputDir=Join-Path $run 'input'
     $reports=Join-Path $run 'results'
     $null=New-Item -ItemType Directory -Path $run
@@ -134,7 +142,11 @@ if($suite -eq 'lifecycle'){
         if(!$hashes.ContainsKey($name)){$hashes[$name]=Get-Sha256 $dest}
         if((Get-Sha256 $dest) -cne $hashes[$name]){throw "Unverified lifecycle input: $name"}
     }
-    $contract=@{version=$version;hashes=$hashes;asar=Get-Sha256 (Join-Path $baseline 'dist/win-unpacked/resources/app.asar')}
+    $contract=@{
+        version=$version; previousVersion=$previousVersion; hashes=$hashes
+        asar=Get-Sha256 (Join-Path $baseline 'dist/win-unpacked/resources/app.asar')
+        executable=Get-Sha256 (Join-Path $baseline 'dist/win-unpacked/WechatNotionWorkbench.exe')
+    }
     [IO.File]::WriteAllText((Join-Path $inputDir 'contract.json'),($contract|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
     $read=[Security.SecurityElement]::Escape($inputDir)
     $write=[Security.SecurityElement]::Escape($reports)

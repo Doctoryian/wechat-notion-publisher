@@ -42,17 +42,28 @@ function ps(script, env = {}) {
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 90000,
       env: { ...process.env, ...env } }).trim();
 }
-function registered(directory, version) {
+function registered(directory, version, checkIdentity = false) {
   ps([
     "$entries=@(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' |",
     "Where-Object { $_.DisplayName -like 'Wechat Notion Workbench*' });",
-    "if(!$env:EXPECT_VERSION){if($entries.Count){throw 'stale registration'};exit 0};",
+    "if(!$env:EXPECT_VERSION){if($entries.Count){throw 'stale registration'};",
+    "foreach($where in 'DesktopDirectory','Programs'){foreach($name in 'Wechat Notion Workbench','WechatNotionWorkbench'){",
+    "if(Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath($where)) ($name+'.lnk'))){throw 'stale shortcut'}}};exit 0};",
     "if($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $env:EXPECT_VERSION){throw 'version'};",
     "$key=Get-ItemProperty ('HKCU:\\Software\\'+$entries[0].PSChildName);",
     "if($key.InstallLocation -ne $env:EXPECT_DIR){throw 'wrong installed folder'};",
-    "if(!(Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) ($key.ShortcutName+'.lnk'))) -or",
-    "!(Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) ($key.ShortcutName+'.lnk')))){throw 'shortcuts'}",
-  ].join(" "), { EXPECT_DIR: directory, EXPECT_VERSION: version });
+    "$exe=Join-Path $env:EXPECT_DIR 'WechatNotionWorkbench.exe';",
+    "$shell=New-Object -ComObject WScript.Shell;",
+    "foreach($where in 'DesktopDirectory','Programs'){",
+    "$file=Join-Path ([Environment]::GetFolderPath($where)) ($key.ShortcutName+'.lnk');",
+    "if(!(Test-Path -LiteralPath $file -PathType Leaf)){throw 'missing shortcut'};",
+    "if($env:CHECK_IDENTITY){$link=$shell.CreateShortcut($file);",
+    "if($link.TargetPath -ne $exe -or ($link.IconLocation -replace ', *0$',',0') -ne ($exe+',0')){throw 'shortcut target or icon'}}};",
+    "if($env:CHECK_IDENTITY){$info=[Diagnostics.FileVersionInfo]::GetVersionInfo($exe);",
+    "if($entries[0].DisplayName -cne 'Wechat Notion Workbench' -or $entries[0].DisplayIcon -ne ($exe+',0') -or",
+    "$info.ProductName -cne $entries[0].DisplayName -or $info.FileDescription -cne $info.ProductName -or",
+    "$info.FileVersion -cne $env:EXPECT_VERSION -or $info.ProductVersion -cne ($env:EXPECT_VERSION+'.0')){throw 'installed identity'}}",
+  ].join(" "), { EXPECT_DIR: directory, EXPECT_VERSION: version, CHECK_IDENTITY: checkIdentity ? "1" : "" });
 }
 function install(file, destination, expected = 0) {
   // NSIS requires /D last, without even an enclosing pair of quotes.
@@ -156,24 +167,31 @@ async function main() {
     assert.equal(sha(path.join(input, name)), contract.hashes[name]);
   }
   const current = (dir) => {
-    registered(dir, contract.version);
+    registered(dir, contract.version, true);
+    assert.equal(sha(path.join(dir, product + ".exe")), contract.executable);
     assert.equal(sha(path.join(dir, "resources", "app.asar")), contract.asar);
     assert.equal(sha(path.join(dir, "resources", "node", "node.exe")), contract.hashes["node.exe"]);
-    assert.ok(fs.existsSync(path.join(dir, "Uninstall " + product + ".exe")));
+    const uninstaller = fs.readFileSync(path.join(dir, "Uninstall " + product + ".exe"));
+    assert.ok(uninstaller.includes(fs.readFileSync(path.join(input, "fixture.png"))), "uninstaller lacks the tray icon");
   };
   pass();
-  step("v0.2.1-default-install-and-synthetic-draft-image-dpapi");
+  step("v" + contract.previousVersion + "-default-install-and-synthetic-draft-image-dpapi");
   install(previous);
-  registered(standard, "0.2.1");
+  registered(standard, contract.previousVersion);
   await verifyData(standard, true);
   fs.mkdirSync(path.dirname(preferences), { recursive: true });
-  fs.writeFileSync(preferences, JSON.stringify({ schema: 1, closeBehavior: "quit", autoCheck: false }), { flag: "wx" });
+  const prefs = contract.previousVersion === "0.2.1"
+    ? { schema: 1, closeBehavior: "quit", autoCheck: false }
+    : { schema: 2, closeBehavior: "quit", minimizeBehavior: "tray", autoCheck: false, skippedVersion: contract.version, windowState: null };
+  fs.writeFileSync(preferences, JSON.stringify(prefs), { flag: "wx" });
   pass();
-  step("upgrade-in-place-preserves-data-and-preferences");
+  step("in-place-upgrade-exe-version-shortcuts-and-uninstall-icon");
   install(setup);
   current(standard);
+  pass();
+  step("upgrade-in-place-preserves-data-and-preferences");
   await verifyData(standard);
-  assert.equal(read(preferences).closeBehavior, "quit");
+  assert.deepEqual(read(preferences), prefs);
   pass();
   step("running-desktop-refuses-upgrade-and-exits-normally");
   const app = spawn(path.join(standard, product + ".exe"), [], { cwd: standard, stdio: "ignore" });
@@ -185,7 +203,13 @@ async function main() {
   ps("if(!(Get-Process -Id $env:TEST_PID).CloseMainWindow()){throw 'close rejected'}", env);
   assert.equal((await Promise.race([appExit, delay(30000, [], { ref: false })]))[0], 0);
   current(standard);
-  assert.equal(read(preferences).autoCheck, false);
+  const retained = read(preferences);
+  assert.equal(retained.closeBehavior, "quit");
+  assert.equal(retained.autoCheck, false);
+  if (prefs.schema === 2) {
+    assert.equal(retained.minimizeBehavior, prefs.minimizeBehavior);
+    assert.equal(retained.skippedVersion, prefs.skippedVersion);
+  }
   pass();
   step("refuse-relocation-and-unowned-file");
   fs.mkdirSync(custom, { recursive: true });
@@ -201,7 +225,7 @@ async function main() {
   step("uninstall-then-reinstall-to-chinese-path-with-spaces");
   await uninstall(standard);
   assert.equal(sha(vault), encrypted);
-  assert.equal(read(preferences).closeBehavior, "quit");
+  assert.deepEqual(read(preferences), retained);
   install(setup, custom);
   current(custom);
   await verifyData(custom);
@@ -214,10 +238,11 @@ async function main() {
   await uninstall(custom);
   assert.ok(fs.existsSync(path.join(data, "app.db")));
   assert.equal(sha(vault), encrypted);
-  assert.equal(read(preferences).autoCheck, false);
+  assert.deepEqual(read(preferences), retained);
   pass();
   fs.writeFileSync(result("lifecycle-result.json"), JSON.stringify({
-    status: "passed", checks, version: contract.version, installerSha256: contract.hashes["candidate.exe"],
+    status: "passed", checks, previousVersion: contract.previousVersion, version: contract.version,
+    installerSha256: contract.hashes["candidate.exe"], executableSha256: contract.executable, preferenceSchema: prefs.schema,
     mode: "offline Windows Sandbox, silent NSIS, native launch, synthetic current-user data",
   }, null, 2), { flag: "wx" });
 }

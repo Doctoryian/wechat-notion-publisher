@@ -4,6 +4,11 @@
 
 ---
 
+## [v0.3.1](https://github.com/Doctoryian/wechat-notion-publisher/releases/tag/v0.3.1) · Windows 正式发行（未签名）
+
+- 修复 Windows 文件属性显示 Electron 版本的问题。主程序和安装器现在显示工作台名称和对应版本，程序、安装向导、快捷方式与托盘沿用同一绿色写作图标。
+- 保留原安装标识、目录、数据与更新策略。仍为未签名包，不会自动下载安装；GitHub 上的 v0.3.0 安装包继续保留。
+
 ## [v0.3.0](https://github.com/Doctoryian/wechat-notion-publisher/releases/tag/v0.3.0) · Windows 正式发行（未签名）
 
 - 当前用户安装改为中文向导。首次安装提供默认位置和自选文件夹，升级沿用已登记的位置；卸载保留稿件、图片、加密凭据和桌面偏好。升级前先退出托盘并[备份本机数据](README.md)。

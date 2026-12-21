@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -13,6 +14,38 @@ const desktop = createRequire(new URL("../desktop/package.json", import.meta.url
 const asar = desktop("@electron/asar");
 const fixtureNotes = "写作体验改进\n<img src=x onerror=alert(1)> 只作文本，不解析 HTML。";
 
+// Read the actual PE resources, not the builder flags or the shell's cached icons.
+function verifyWindowsResources(archive, version) {
+  const { NtExecutable, NtExecutableResource, Resource, Data } = desktop("resedit");
+  const { releaseProduct, fileName } = desktop("./release-update.cjs");
+  const icons = Data.IconFile.from(fs.readFileSync(desktop.resolve("./workbench.ico"))).icons;
+  const appDir = path.dirname(path.dirname(archive));
+  const app = path.join(appDir, releaseProduct.executableName + ".exe");
+  for (const file of [app, path.join(path.dirname(appDir), fileName(version))]) {
+    const { entries } = NtExecutableResource.from(NtExecutable.from(fs.readFileSync(file)));
+    const [info] = Resource.VersionInfo.fromEntries(entries);
+    const values = info.getStringValues(info.getAllLanguagesForStringValues()[0]);
+    assert.equal(values.ProductName, releaseProduct.productName);
+    assert.equal(values.FileDescription, releaseProduct.productName);
+    assert.equal(values.FileVersion, version);
+    assert.equal(values.ProductVersion, file === app ? version + ".0" : version);
+    const [group] = Resource.IconGroupEntry.fromEntries(entries);
+    assert.equal(group.icons.length, icons.length);
+    for (const { data } of icons) {
+      const frame = group.icons.find((icon) => (icon.width || 256) === data.width && icon.width === icon.height);
+      const resource = entries.find((e) => e.type === 3 && e.id === frame?.iconID && e.lang === group.lang);
+      assert.ok(resource && Buffer.from(resource.bin).equals(Buffer.from(data.bin)), "wrong icon at " + data.width);
+    }
+    if (file === app) {
+      const integrity = entries.find((e) => e.type === "INTEGRITY" && e.id === "ELECTRONASAR");
+      const record = JSON.parse(Buffer.from(integrity.bin)).find((e) => e.file === "resources\\app.asar");
+      assert.equal(record.alg, "SHA256");
+      assert.equal(record.value, createHash("sha256").update(asar.getRawHeader(archive).headerString).digest("hex"));
+    }
+  }
+  console.log("PE PASS product name, version, " + icons.length + " icon sizes, setup and ASAR integrity");
+}
+
 function simulateShell(resources, dir, origin) {
   const archive = path.join(resources, "app.asar");
   const extract = (name) => asar.extractFile(archive, name);
@@ -23,6 +56,8 @@ function simulateShell(resources, dir, origin) {
   const pkg = JSON.parse(extract("package.json"));
   assert.equal(pkg.workbenchRuntime, "product");
   assert.deepEqual(pkg.workbenchRelease, { schema: 1, kind: "notify" });
+  verifyWindowsResources(archive, pkg.version);
+  const trayIcon = path.join(archive, "tray-icon.png");
   const controls = desktop("./desktop-controls.cjs");
   const releases = desktop("./release-update.cjs");
   const events = new EventEmitter();
@@ -43,6 +78,7 @@ function simulateShell(resources, dir, origin) {
     constructor(options) {
       super();
       assert.ok(!options.webPreferences.nodeIntegration && options.webPreferences.contextIsolation && options.webPreferences.sandbox);
+      assert.equal(options.icon, trayIcon);
       mock.window = this;
       this.webContents = Object.assign(new EventEmitter(), {
         mainFrame: { url: origin + "/" }, getURL: () => origin + "/", setWindowOpenHandler() {},
@@ -75,9 +111,9 @@ function simulateShell(resources, dir, origin) {
     screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) },
     session: { fromPartition: () => ({ setPermissionCheckHandler() {}, setPermissionRequestHandler() {},
       webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {} } }) },
-    nativeImage: { createFromPath: () => ({ isEmpty: () => false }) },
+    nativeImage: { createFromPath: (file) => ({ isEmpty: () => file !== trayIcon, file }) },
     Tray: class extends EventEmitter {
-      constructor() { super(); mock.tray = this; }
+      constructor(icon) { super(); assert.equal(icon.file, trayIcon); mock.tray = this; }
       setContextMenu(menu) { this.menu = menu; }
       setToolTip() {}
       isDestroyed() { return false; }
