@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -12,10 +12,11 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
-import { EmptyState } from "../workbench-ui";
+import { EmptyState, StudioDialog } from "../workbench-ui";
 import { apiJson, apiSseStream } from "@/lib/client-api";
 import type { AiChatMessageRecord, AiProviderPublic, LocalDraft } from "@/lib/types";
 
+const MAX_MESSAGE_CHARS = 4000;
 const STARTER_PROMPTS = [
   { label: "列文章大纲", text: "请基于当前稿件主题，帮我整理一份结构清晰的公众号文章大纲（含 3~4 个核心小节）。" },
   { label: "优化开头钩子", text: "请帮我写 3 个更抓人的公众号开头钩子（每版 80 字以内，不要套话）。" },
@@ -39,63 +40,73 @@ export function AiChatTab({
   onSettingsNavigate: (event: { preventDefault: () => void }) => void;
 }) {
   const [messages, setMessages] = useState<AiChatMessageRecord[]>([]);
-  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyState, setHistoryState] = useState<"loading" | "error" | "ready">("loading");
+  const [clearState, setClearState] = useState<"idle" | "confirm" | "busy">("idle");
   const [input, setInput] = useState("");
-  const [includeDraftContext, setIncludeDraftContext] = useState(true);
+  const [contextTarget, setContextTarget] = useState<string | null>(null);
+  const includeDraftContext = contextTarget !== null && contextTarget === selectedProvider?.id;
   const [streaming, setStreaming] = useState(false);
   const [pendingUserText, setPendingUserText] = useState("");
   const [streamingReply, setStreamingReply] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const abortRef = useRef<AbortController | null>(null);
-  const listEndRef = useRef<HTMLDivElement>(null);
+  const historyRequest = useRef(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const followChatRef = useRef(true);
 
-  useEffect(() => {
-    let active = true;
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setStreaming(false);
-    setPendingUserText("");
-    setStreamingReply("");
-    setErrorMsg("");
-    setLoadingHistory(true);
-
-    void apiJson<{ messages?: AiChatMessageRecord[]; error?: string }>(
+  const loadHistory = useCallback(async () => {
+    const request = ++historyRequest.current;
+    setHistoryState("loading");
+    const response = await apiJson<{ messages?: AiChatMessageRecord[] }>(
       `/api/ai/chat?draftId=${encodeURIComponent(activeDraft.id)}`
-    )
-      .then((res) => {
-        if (!active) return;
-        if (res.ok && res.data.messages) {
-          setMessages(res.data.messages);
-        } else {
-          setMessages([]);
-          if (res.data.error) setErrorMsg(res.data.error);
-        }
-      })
-      .catch(() => {
-        if (active) setMessages([]);
-      })
-      .finally(() => {
-        if (active) setLoadingHistory(false);
-      });
-
-    return () => {
-      active = false;
-      abortRef.current?.abort();
-    };
+    ).catch(() => null);
+    if (request !== historyRequest.current) return;
+    if (!response?.ok || !Array.isArray(response.data.messages)) {
+      setHistoryState("error");
+      return;
+    }
+    setMessages(response.data.messages);
+    setHistoryState("ready");
   }, [activeDraft.id]);
 
   useEffect(() => {
-    listEndRef.current?.scrollIntoView({ block: "nearest" });
-  }, [messages.length, streamingReply]);
+    setStreaming(false);
+    setMessages([]);
+    setInput("");
+    setContextTarget(null);
+    setClearState("idle");
+    setPendingUserText("");
+    setStreamingReply("");
+    setErrorMsg("");
+    followChatRef.current = true;
+    void loadHistory();
+    return () => {
+      historyRequest.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [loadHistory]);
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (list && followChatRef.current && (messages.length || streamingReply || pendingUserText)) {
+      list.scrollTop = list.scrollHeight;
+    }
+  }, [messages.length, streamingReply, pendingUserText]);
+
+  const overLimit = input.trim().length > MAX_MESSAGE_CHARS;
+  const canSend = !overLimit && historyState === "ready" && clearState === "idle" && !streaming && !!selectedProvider?.hasApiKey;
 
   async function handleSend() {
     const trimmed = input.trim();
-    if (!trimmed || streaming || !selectedProvider?.hasApiKey) return;
+    if (!canSend || !trimmed || !selectedProvider || abortRef.current) return;
 
     setErrorMsg("");
+    followChatRef.current = true;
     setStreaming(true);
     setPendingUserText(trimmed);
     setStreamingReply("");
+    setContextTarget(null);
     setInput("");
 
     const controller = new AbortController();
@@ -120,6 +131,7 @@ export function AiChatTab({
         },
         {
           onEvent(event, data) {
+            if (abortRef.current !== controller) return;
             const payload = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
             if (event === "delta" && typeof payload.text === "string") {
               setStreamingReply((prev) => prev + payload.text);
@@ -138,6 +150,7 @@ export function AiChatTab({
         controller.signal
       );
 
+      if (abortRef.current !== controller) return;
       if (streamError) {
         setErrorMsg(streamError);
         setInput(trimmed);
@@ -153,6 +166,7 @@ export function AiChatTab({
       const refreshed = await apiJson<{ messages?: AiChatMessageRecord[] }>(
         `/api/ai/chat?draftId=${encodeURIComponent(activeDraft.id)}`
       ).catch(() => null);
+      if (abortRef.current !== controller) return;
       if (refreshed?.ok && refreshed.data.messages) {
         setMessages(refreshed.data.messages);
       } else {
@@ -167,6 +181,7 @@ export function AiChatTab({
         }
       }
     } catch (e) {
+      if (abortRef.current !== controller) return;
       if ((e as Error).name === "AbortError") {
         setErrorMsg("已停止生成，本次未完成对话未写入历史。");
         setInput(trimmed);
@@ -175,20 +190,26 @@ export function AiChatTab({
         setInput(trimmed);
       }
     } finally {
-      abortRef.current = null;
-      setStreaming(false);
-      setPendingUserText("");
-      setStreamingReply("");
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setStreaming(false);
+        setPendingUserText("");
+        setStreamingReply("");
+      }
     }
   }
 
   async function handleClearHistory() {
-    if (streaming || !messages.length) return;
+    if (streaming || !messages.length || clearState !== "confirm") return;
+    const request = ++historyRequest.current;
+    setClearState("busy");
     setErrorMsg("");
     const res = await apiJson<{ ok?: boolean; error?: string }>(
       `/api/ai/chat?draftId=${encodeURIComponent(activeDraft.id)}`,
       { method: "DELETE" }
     ).catch(() => null);
+    if (request !== historyRequest.current) return;
+    setClearState("idle");
     if (!res?.ok) {
       setErrorMsg(res?.data.error ?? "清空对话失败。");
       return;
@@ -211,7 +232,7 @@ export function AiChatTab({
       <div className="space-y-3" data-testid="ai-chat-tab">
         <EmptyState icon={MessageSquare} title="请先选择可用的文本模型">
           <p className="mb-2">在上方选择已配置 API Key 的模型后，即可围绕本篇稿件进行多轮共创。</p>
-          <Link className="studio-button studio-button-small" href="/settings" onNavigate={onSettingsNavigate}>
+          <Link className="studio-button studio-button-small" href="/settings#ai" onNavigate={onSettingsNavigate}>
             前往连接设置
           </Link>
         </EmptyState>
@@ -227,22 +248,42 @@ export function AiChatTab({
           type="button"
           className="studio-button studio-button-small studio-button-ghost"
           data-testid="ai-chat-clear-btn"
-          disabled={streaming || messages.length === 0}
-          onClick={() => void handleClearHistory()}
+          disabled={streaming || historyState !== "ready" || !messages.length}
+          onClick={() => setClearState("confirm")}
         >
           <Trash2 size={12} aria-hidden="true" /> 清空对话
         </button>
       </div>
+      {clearState !== "idle" && <StudioDialog title="清空这篇文章的对话？" eyebrow="本机对话记录"
+        busy={clearState === "busy"} onDismiss={() => setClearState("idle")}>
+        <p className="text-sm">清空后无法恢复。文章正文和其他稿件的对话不受影响。</p>
+        <div className="studio-dialog-footer">
+          <button type="button" className="studio-button" data-testid="ai-clear-cancel"
+            disabled={clearState === "busy"} onClick={() => setClearState("idle")}>取消</button>
+          <button type="button" className="studio-button studio-button-danger" data-testid="ai-clear-confirm"
+            disabled={clearState === "busy"} onClick={() => void handleClearHistory()}>确认清空</button>
+        </div>
+      </StudioDialog>}
 
-      <div className="ai-chat-list" data-testid="ai-chat-messages" aria-live="polite">
-        {loadingHistory ? (
+      <div ref={listRef} className="ai-chat-list" data-testid="ai-chat-messages" aria-live="polite"
+        onScroll={(event) => {
+          const target = event.currentTarget;
+          followChatRef.current = target.scrollHeight - target.scrollTop - target.clientHeight < 32;
+        }}>
+        {historyState === "error" ? (
+          <div role="alert" className="creator-inline text-xs">
+            对话记录读取失败，未发送新消息。
+            <button type="button" className="studio-button studio-button-small" data-testid="ai-retry-history"
+              onClick={() => void loadHistory()}>重新读取对话</button>
+          </div>
+        ) : historyState === "loading" ? (
           <div className="flex items-center gap-1.5 text-xs studio-muted p-3">
             <Loader2 size={14} className="animate-spin" /> 读取本稿对话记录…
           </div>
         ) : messages.length === 0 && !pendingUserText ? (
           <div className="p-3 space-y-2">
             <p className="text-xs studio-muted">
-              围绕当前稿件自由提问、头脑风暴大纲或打磨金句，回复可一键插入光标处：
+              选择一个问题或自己输入。需要针对原文给建议时，发送前勾选「附带原稿」。
             </p>
             <div className="flex flex-wrap gap-1.5">
               {STARTER_PROMPTS.map((chip) => (
@@ -250,7 +291,7 @@ export function AiChatTab({
                   key={chip.label}
                   type="button"
                   className="ai-chip-btn"
-                  onClick={() => setInput(chip.text)}
+                  onClick={() => setInput((current) => current.trim() ? current + "\n" + chip.text : chip.text)}
                 >
                   {chip.label}
                 </button>
@@ -318,7 +359,6 @@ export function AiChatTab({
             )}
           </>
         )}
-        <div ref={listEndRef} />
       </div>
 
       {errorMsg && (
@@ -329,14 +369,16 @@ export function AiChatTab({
       )}
 
       <div className="wb-list-surface space-y-2">
+        <p className="text-[11px] studio-muted">发送时会带上本稿最近 20 条对话和所选人设。原稿仅在勾选时附带。</p>
         <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
           <input
             type="checkbox"
+            data-testid="ai-chat-include-draft"
             checked={includeDraftContext}
             disabled={streaming}
-            onChange={(e) => setIncludeDraftContext(e.target.checked)}
+            onChange={(e) => setContextTarget(e.target.checked ? selectedProvider.id : null)}
           />
-          附带当前稿件标题与正文作为上下文（最多前 6000 字）
+          仅本次附带原稿（已保存的标题和 Markdown 前 6000 字）
         </label>
         <textarea
           className="studio-control text-xs"
@@ -344,15 +386,21 @@ export function AiChatTab({
           rows={3}
           disabled={streaming}
           value={input}
+          aria-label="写作问题"
+          aria-invalid={overLimit}
+          aria-describedby={overLimit ? "ai-chat-limit" : undefined}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
-            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+            if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
               e.preventDefault();
               void handleSend();
             }
           }}
           placeholder="输入写作问题或共创指令…（Ctrl + Enter 发送）"
         />
+        {overLimit && <p id="ai-chat-limit" role="alert" className="studio-note" data-tone="danger">
+          单条消息最多 {MAX_MESSAGE_CHARS} 个字符，请缩短后再发送。内容已保留在输入框中。
+        </p>}
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] studio-muted">
             发送至 {selectedProvider.name}，可能产生费用
@@ -362,7 +410,7 @@ export function AiChatTab({
               type="button"
               data-testid="ai-chat-send-btn"
               className="studio-button studio-button-primary studio-button-small"
-              disabled={!input.trim() || !selectedProvider.hasApiKey}
+              disabled={!input.trim() || !canSend}
               onClick={() => void handleSend()}
             >
               <Send size={13} aria-hidden="true" /> 发送

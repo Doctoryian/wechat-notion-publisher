@@ -280,7 +280,7 @@ async function checkFromMenu() {
   await desktopUpdater.check();
   if (!window || window.isDestroyed() || stopping) return;
   const state = desktopState();
-  const message = state.updateStatus === "available" ? `发现新版 v${state.updateVersion}，请在设置 → 关于与更新中查看。`
+  const message = state.updateStatus === "available" ? `发现新版 v${state.updateVersion}，请在连接设置 → 偏好与版本 → 关于与更新中查看。`
     : state.updateStatus === "current" ? "当前已是最新版本。"
       : state.updateStatus === "check-failed" ? "检查失败，请确认网络后重试。" : "已有更新操作正在进行。";
   await dialog.showMessageBox(window, { message }).catch(reportDesktopError);
@@ -320,8 +320,9 @@ function bindDesktopControls(dataDir) {
       case "install":
         if (activeUpdate?.canInstall !== true) throw new Error("本机版仅支持手动下载安装。");
         return desktopUpdater.install(value);
-      case "later": return desktopUpdater.later();
+      case "later": return desktopUpdater.later(value);
       case "skip": return desktopUpdater.skip(value);
+      case "restore": return desktopUpdater.restore(value);
       case "release":
         if (!productRuntime || !activeUpdate || !value || desktopUpdater.snapshot().updateVersion !== value) {
           throw new Error("版本已变化，请重新检查。");
@@ -341,6 +342,7 @@ function bindDesktopControls(dataDir) {
         return;
       case "open-data": return systemActions.openData();
       case "uninstall": return systemActions.openUninstall();
+      case "programs": return systemActions.openPrograms();
       case "close-behavior":
         if (preferences.set("closeBehavior", value)) sendDesktopState();
         return;

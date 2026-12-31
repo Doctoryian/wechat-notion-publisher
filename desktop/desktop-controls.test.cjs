@@ -122,7 +122,7 @@ test("concurrent checks share one lookup and a new version never downloads by ch
   assert.equal(state.updateVersion, "0.1.1");
   assert.equal(state.showUpdateNotice, true);
   assert.equal("sha256" in state, false);
-  controls.later();
+  controls.later(state.updateVersion);
   await controls.check();
   assert.equal(controls.snapshot().showUpdateNotice, false);
   assert.equal(controls.snapshot().updateVersion, "0.1.1");
@@ -213,11 +213,45 @@ test("read-only updates support manual checks, persistent skip, undo and new ver
   await controls.check();
   assert.equal(controls.snapshot().showUpdateNotice, false);
   assert.equal(controls.snapshot().updateVersion, "1.2.3");
-  controls.skip(null);
+  controls.restore("1.2.3");
   assert.equal(controls.snapshot().showUpdateNotice, true);
   controls.skip("1.2.3");
   current = "1.2.4";
   await controls.check();
   assert.equal(controls.snapshot().showUpdateNotice, true);
   assert.equal(calls, 3);
+});
+
+test("reminders target the displayed version; restore does not clear a newer snooze", async () => {
+  let skipped = null, current = "0.4.2";
+  const controls = createDesktopUpdater({
+    version: "0.4.1", updater: { canInstall: false, check: async () => ({ version: current }) },
+    getAutoCheck: () => false, getSkippedVersion: () => skipped,
+    saveSkippedVersion: (version) => { skipped = version; }, onChange() {}, onError: assert.fail,
+  });
+  assert.throws(() => controls.later(current), /版本/);
+  await controls.check();
+  controls.skip(current);
+  assert.throws(() => controls.later(current), /版本/);
+  current = "0.4.3";
+  const checking = controls.check();
+  assert.throws(() => controls.restore("0.4.2"), /版本/);
+  await checking;
+  assert.throws(() => controls.later("0.4.2"), /版本/);
+  assert.throws(() => controls.later(), /版本/);
+  assert.throws(() => controls.skip(null), /版本/);
+  assert.equal(controls.snapshot().showUpdateNotice, true);
+  controls.later(current);
+  controls.restore("0.4.2");
+  assert.equal(skipped, null);
+  assert.equal(controls.snapshot().showUpdateNotice, false);
+  current = "0.4.4";
+  await controls.check();
+  assert.equal(controls.snapshot().showUpdateNotice, true);
+  controls.skip(current);
+  assert.throws(() => controls.restore("0.4.2"), /版本/);
+  assert.equal(skipped, current);
+  controls.dispose();
+  assert.throws(() => controls.restore(current), /版本/);
+  assert.equal(skipped, current);
 });

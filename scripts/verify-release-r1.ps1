@@ -3,6 +3,9 @@ param(
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$')][string]$BaselineRun,
     [Parameter(ParameterSetName='SignedFixture')][switch]$FormalUpdate,
     [Parameter(Mandatory=$true,ParameterSetName='Lifecycle')][ValidateNotNullOrEmpty()][string]$PreviousInstaller,
+    [Parameter(ParameterSetName='Lifecycle')]
+    [ValidatePattern('\A(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\z')]
+    [string]$ExpectedCandidateVersion,
     [Parameter(ParameterSetName='Lifecycle')][switch]$PrepareOnly
 )
 
@@ -109,10 +112,15 @@ $pins=Get-Content -LiteralPath (Join-Path $desktop 'runtime-inputs.json') -Raw -
 # This separate, unsigned test never writes the native PASS marker required by R1/R2.
 if($suite -eq 'lifecycle'){
     $version=(Get-Content -LiteralPath (Join-Path $repo 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    if($ExpectedCandidateVersion){
+        if(@($ExpectedCandidateVersion.Split('.') | Where-Object { [int]$_ -gt 65535 }).Count){throw 'Invalid Windows candidate version.'}
+        $version=$ExpectedCandidateVersion
+    }
     # Identify a known public baseline by its bytes, never by its filename.
     $published=@{
         '011DBEFC0E54AEF1595CA8F2A8319A1BCBB0B29344D45B4ED1BB1065BE633D79'='0.2.1'
         '16E4EA029E49BDC7E46DF0C54FA3E660FC11A0B2748B65C45BBFBDDFC88C625F'='0.3.0'
+        '27AB17F613D0555C1D6341B57C150B885BD8BE8CD00F9640FA8B0E1240302ED4'='0.3.1'
     }
     $oldHash=Get-Sha256 $PreviousInstaller
     $previousVersion=$published[$oldHash]
@@ -120,6 +128,7 @@ if($suite -eq 'lifecycle'){
        $receipt.installer -cne "WechatNotionWorkbench-$version-x64-Setup.exe" -or
        $receipt.profile -cne 'release-candidate' -or $receipt.runtimeMode -cne 'product' -or
        $receipt.signed -ne $false -or $receipt.releaseUpdateEnabled -ne $false -or $receipt.updatePolicy -cne 'notify' -or
+       $receipt.node -cne $pins.nodeVersion -or $receipt.electron -cne $pins.electronVersion -or
        !$previousVersion -or [version]$previousVersion -ge [version]$version){
         throw 'Expected a pinned older public installer and the current manual candidate.'
     }
@@ -127,14 +136,20 @@ if($suite -eq 'lifecycle'){
     $reports=Join-Path $run 'results'
     $null=New-Item -ItemType Directory -Path $run
     $null=New-Item -ItemType Directory -Path $inputDir,$reports
+    $node=Join-Path $baseline 'payload/node/node.exe'
+    if((Get-Sha256 $node) -cne $pins.nodeExeSha256){throw 'Unverified candidate runtime.'}
+    $inventory=Join-Path $inputDir 'inventory.json'
+    & $node (Join-Path $PSScriptRoot 'desktop-package-check.mjs') candidate $baseline $verified $version $inventory
+    if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $inventory -PathType Leaf)){throw 'Candidate package verification failed.'}
     $files=@{
         'previous.exe'=$PreviousInstaller
         'candidate.exe'=Join-Path $verified $receipt.installer
-        'node.exe'=Join-Path $baseline 'payload/node/node.exe'
+        'node.exe'=$node
         'lifecycle.mjs'=Join-Path $PSScriptRoot 'verify-desktop-lifecycle.mjs'
         'fixture.png'=Join-Path $desktop 'tray-icon.png'
     }
     $hashes=@{'previous.exe'=$oldHash;'candidate.exe'=$receipt.sha256;'node.exe'=$pins.nodeExeSha256}
+    $hashes['inventory.json']=Get-Sha256 $inventory
     foreach($name in $files.Keys){
         $dest=Join-Path $inputDir $name
         Copy-Item -LiteralPath $files[$name] -Destination $dest
@@ -143,9 +158,8 @@ if($suite -eq 'lifecycle'){
         if((Get-Sha256 $dest) -cne $hashes[$name]){throw "Unverified lifecycle input: $name"}
     }
     $contract=@{
-        version=$version; previousVersion=$previousVersion; hashes=$hashes
-        asar=Get-Sha256 (Join-Path $baseline 'dist/win-unpacked/resources/app.asar')
-        executable=Get-Sha256 (Join-Path $baseline 'dist/win-unpacked/WechatNotionWorkbench.exe')
+        version=$version; previousVersion=$previousVersion; hashes=$hashes; runId=$BaselineRun
+        asar=$receipt.asarSha256; executable=$receipt.executableSha256
     }
     [IO.File]::WriteAllText((Join-Path $inputDir 'contract.json'),($contract|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
     $read=[Security.SecurityElement]::Escape($inputDir)

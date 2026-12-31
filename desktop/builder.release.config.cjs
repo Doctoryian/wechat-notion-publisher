@@ -8,6 +8,8 @@ const pkg = require("./package.json");
 const { readDesktopRuntime } = require("./desktop-controls.cjs");
 const { releaseProduct, releaseVersion, readReleasePolicy } = require("./release-update.cjs");
 
+const here = path.dirname(require.resolve("./package.json"));
+const sidebar = path.join(here, "installer-sidebar.bmp");
 const profile = pkg.workbenchRelease;
 if (pkg.name !== releaseProduct.packageName || !releaseVersion(pkg.version)) {
   throw new Error("Expected a stable workbench product and version.");
@@ -35,21 +37,25 @@ module.exports = {
     ...base.win,
     signAndEditExecutable: true,
     signExecutable: false,
-    icon: path.join(__dirname, "workbench.ico"),
+    icon: path.join(here, "workbench.ico"),
   },
   files: [...base.files.filter((name) => name !== "installed-credentials-smoke.cjs"), "release-update.cjs", "update-artifact.cjs", "windows-signature.cjs",
     ...(policy?.sandbox ? ["installed-credentials-smoke.cjs", "r1-installed-smoke.cjs"] : [])],
-  afterPack: ({ appOutDir }) => { prepareInstaller(appOutDir); },
+  afterPack: ({ appOutDir }) => {
+    prepareInstaller(appOutDir, here, { manualSetup: runtime === "product" && profile.kind === "notify" });
+  },
   nsis: {
     ...base.nsis,
     oneClick: false,
     // Our MUI directory page has an upgrade guard instead of a substring check.
-    include: path.join(__dirname, "installer.nsh"),
+    include: path.join(here, "installer.nsh"),
     installerLanguages: ["zh_CN"],
     allowElevation: false,
     packElevateHelper: false,
     runAfterFinish: true,
-    uninstallDisplayName: releaseProduct.productName,
+    // Keep the PE, shortcut, registry and upgrade identities stable.
+    uninstallDisplayName: `${releaseProduct.productName} · 公众号写作工作台`,
+    ...(!policy?.sandbox ? { installerSidebar: sidebar, uninstallerSidebar: sidebar } : {}),
     artifactName: `${releaseProduct.executableName}-\${version}-x64-Setup.exe`,
   },
 };

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getPublishOperation, listPublishOperations } from "@/lib/db";
+import { getPublishOperation, listPublishOperations, publishActivity } from "@/lib/db";
 import { IsolatedNetworkBlockedError } from "@/lib/env-isolation";
 import {
   executePublishOperation,
@@ -13,6 +13,15 @@ export async function GET(req: NextRequest) {
   const err = validateLocalRequest(req, false);
   if (err) return err;
 
+  const query = req.nextUrl.searchParams;
+  if (query.get("view") === "activity") {
+    const page = Number(query.get("page") ?? "1");
+    const account = query.get("accountId") ?? "";
+    if (!Number.isSafeInteger(page) || page < 1 || account.length > 128) {
+      return NextResponse.json({ error: "推稿记录查询条件无效。" }, { status: 400 });
+    }
+    return NextResponse.json(publishActivity(page, account, query.get("pending") === "1"));
+  }
   const draftId = req.nextUrl.searchParams.get("draftId") ?? undefined;
   const operationId = req.nextUrl.searchParams.get("operationId") ?? undefined;
 

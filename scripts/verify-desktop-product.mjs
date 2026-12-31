@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { CdpClient, buildCleanIsolatedEnv, findChromeBinary, getFreePort, startMockPlatformServer } from "./verify-a1-browser.mjs";
 import { verifyDesktopUi } from "./verify-desktop-ui.mjs";
+import { verifyPublicPaths } from "./desktop-package-check.mjs";
 
 const managedHeader = "x-workbench-preview-session";
 const guard = fileURLToPath(new URL("../desktop/build-network-guard.cjs", import.meta.url));
@@ -156,6 +157,9 @@ async function main() {
   const inventory = () => fs.readdirSync(resources, { recursive: true }).sort();
   const before = inventory();
   const service = path.join(resources, "workbench");
+  const repo = fileURLToPath(new URL("../", import.meta.url));
+  const scanned = verifyPublicPaths(resources, [path.resolve(repo), process.env.USERPROFILE]);
+  console.log(`PACKAGED PATH PASS files=${scanned}`);
   const node = path.join(resources, "node", "node.exe");
   assert.ok(fs.statSync(path.join(service, "server.js")).isFile() && fs.statSync(node).isFile());
   const notice = "THIRD_PARTY_NOTICES.txt";
@@ -204,6 +208,18 @@ async function main() {
       assert.ok(Object.values(mock.stats).every((count) => count === 0), "saving settings must not contact providers");
       passed("synthetic settings saved without secret echo or provider calls");
 
+      const library = (action, fields = {}) => post("/api/drafts", { action, ...fields }).then((res) => json(res, 200));
+      assert.equal((await post("/api/drafts", { action: "restore_backup" }, { "x-workbench-csrf": "" })).status, 403);
+      assert.equal((await post("/api/settings", { action: "check_notion_read", sourceId: source.id },
+        { origin: "http://127.0.0.1:1" })).status, 403);
+      assert.equal(mock.notionQuerySizes.length, 0);
+      assert.deepEqual(await settings({ action: "check_notion_read", sourceId: source.id }), { readable: true });
+      assert.deepEqual(mock.notionQuerySizes, [1]);
+      assert.equal((await library("list_summaries")).total, 0);
+      const preferences = await settings({ action: "update_preferences", patch: { pageSize: 5 } });
+      assert.equal(preferences.creatorPreferences.pageSize, 5);
+      passed("managed connection check reads one page without importing; invalid session requests blocked");
+
       assert.equal((await http("/api/wechat/drafts?accountId=" + account.id, { headers: managed })).status, 403);
       await verifyManualDraftRead({ origin, managed, dir, mock, resources });
       passed("real browser: WeChat loads only on refresh, script controls hidden");
@@ -219,6 +235,29 @@ async function main() {
       assert.ok((await cover.arrayBuffer()).byteLength > 0);
       assert.equal((await read("/_next/image?url=%2Fapi%2Fassets%2Fcover&w=640&q=75")).status, 404);
       passed("Notion import persisted a readable local cover without the Next image optimizer");
+
+      const duplicate = await json(await post("/api/notion", { action: "import_page", sourceId: source.id,
+        pageUrlOrId: listing.items[0].pageId, fromDatabase: true }), 409);
+      assert.equal(duplicate.existingDraft.id, draft.id);
+      const { items } = await library("list_summaries", { recent: true, pageSize: 6 });
+      assert.equal(items.length, 1);
+      assert.equal("markdown" in items[0], false);
+      const media = await json(await post("/api/assets", { action: "list", page: 1 }), 200);
+      assert.ok(media.items.some((item) => item.id === draft.coverAssetId));
+      const { archive } = await library("export_archive");
+      assert.equal(archive.articles.length, 1);
+      assert.doesNotMatch(JSON.stringify(archive), /desktop-fixture-app-secret|ntn_desktop_fixture_only|sk-desktop-fixture-only/);
+      const restored = await library("restore_archive", { archive });
+      const copy = (await json(await read("/api/drafts/" + restored.firstId), 200)).draft;
+      assert.equal(copy.sourceType, "local");
+      assert.equal(copy.sourceRef, null);
+      assert.notEqual(copy.coverAssetId, draft.coverAssetId);
+      await library("manage", { operation: "trash", items: [{ id: copy.id, revision: copy.revision }] });
+      const bin = await library("list_summaries", { trash: true });
+      assert.equal(bin.trashCount, 1);
+      await library("manage", { operation: "restore", items: bin.items });
+      assert.equal((await library("list_summaries")).total, 2);
+      passed("packaged duplicate prevention, summaries, local media, detached archive restore and recycle bin");
 
       const { candidate } = await json(await post("/api/ai", { draftId: draft.id, expectedRevision: draft.revision,
         providerId: provider.id, taskType: "polish" }), 200);
@@ -243,6 +282,10 @@ async function main() {
       const repeated = await json(await post("/api/publish", confirmation), 200);
       assert.equal(repeated.duplicate, true);
       assert.deepEqual(writes(), [1, 1, 1]);
+      const history = await json(await read("/api/publish?view=activity"), 200);
+      assert.equal(history.total, 1);
+      assert.equal(history.items[0].status, "completed");
+      assert.equal("snapshot" in history.items[0], false);
       passed("zero writes before confirmation, one draft/writeback after, replays do not write");
     });
     assert.deepEqual(inventory(), before, "desktop usage must not add caches inside the installation");

@@ -160,6 +160,7 @@ test("Windows DPAPI 在桌面精简 PATH 下持久化真实密文，读取端不
 
 test("普通 Web 构建不启用独立桌面包或桌面凭据入口", async () => {
   useData("normal-web", false);
+  assert.equal(webConfig.outputFileTracingRoot, path.resolve(__dirname, ".."));
   assert.equal(webConfig.output, undefined);
   assert.equal(fs.existsSync(path.join(process.cwd(), "src", "middleware.ts")), false);
   const response = await getSettings(request(undefined, true, origin, false));

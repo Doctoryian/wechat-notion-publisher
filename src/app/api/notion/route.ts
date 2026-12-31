@@ -1,16 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
-import { downloadAndSaveRemoteAsset } from "@/lib/assets";
-import { createDraft, getNotionSourceWithToken } from "@/lib/db";
+import { importNotionDraft } from "@/lib/notion-import";
+import {
+  findNotionImports,
+  getNotionSourceWithToken,
+} from "@/lib/db";
 import {
   classifyNotionError,
-  convertNotionBlocksToMarkdown,
   createOfficialNotionAdapter,
   extractDatabaseDataSources,
   extractNotionPageId,
   extractPageMetadata,
+  NOTION_LIST_PAGE_SIZE,
   NotionMultiDataSourceError,
+  readNotionListWithRetry,
 } from "@/lib/notion";
-import { redactSecrets, validateLocalRequest } from "@/lib/security";
+import { validateLocalRequest } from "@/lib/security";
+import type { ImportedDraftLink } from "@/lib/types";
+
+function duplicateResponse(existingDraft: ImportedDraftLink | null) {
+  return NextResponse.json({
+    existingDraft,
+    error: existingDraft ? "这个页面已经导入过。" : "关联稿已变更，请刷新列表后重新选择。",
+  }, { status: 409 });
+}
 
 export async function POST(req: NextRequest) {
   const err = validateLocalRequest(req, true);
@@ -71,13 +83,14 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const res = await client.queryDataSource({
+      const queryDataSource = client.queryDataSource;
+      const res = await readNotionListWithRetry(() => queryDataSource({
         dataSourceId: ntn.source.dataSourceId,
         databaseId: ntn.source.databaseId,
         filter,
         startCursor,
-        pageSize: 15,
-      });
+        pageSize: NOTION_LIST_PAGE_SIZE,
+      }));
 
       const items = res.results.map((page) => {
         const meta = extractPageMetadata(page, mapping);
@@ -91,9 +104,10 @@ export async function POST(req: NextRequest) {
         };
       });
 
+      const imported = findNotionImports(sourceId, items.map((item) => item.pageId));
       return NextResponse.json({
         resolvedDataSourceId: res.resolvedDataSourceId,
-        items,
+        items: items.map((item) => ({ ...item, existingDraft: imported.get(item.pageId) })),
         hasMore: res.has_more,
         nextCursor: res.next_cursor,
       });
@@ -109,57 +123,13 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const fromDatabase = Boolean(body.fromDatabase);
-      const page = await client.retrievePage(pageId);
-      const meta = extractPageMetadata(page, ntn.source.fieldMapping);
-
-      const converted = await convertNotionBlocksToMarkdown({
-        client,
-        rootBlockId: pageId,
-      });
-
-      let coverAssetId: string | null = null;
-      const warnings = [...converted.warnings];
-      if (meta.coverUrl) {
-        try {
-          const coverAsset = await downloadAndSaveRemoteAsset({
-            url: meta.coverUrl,
-            sourceType: "notion_file",
-            sourceRef: `notion_cover:${pageId}`,
-          });
-          coverAssetId = coverAsset.id;
-        } catch (coverErr) {
-          warnings.push({
-            code: "IMAGE_EXPIRED",
-            message: `Notion 封面图下载失败：${redactSecrets((coverErr as Error).message)}`,
-            location: "cover",
-            blocking: false,
-          });
-        }
+      const { copyOfDraftId } = body;
+      if (copyOfDraftId !== undefined && (typeof copyOfDraftId !== "string" || !copyOfDraftId.trim())) {
+        return NextResponse.json({ error: "请选择要保留的原稿。" }, { status: 400 });
       }
-
-      const draft = createDraft({
-        sourceType: fromDatabase ? "notion_db" : "notion_page",
-        sourceRef: {
-          notionSourceId: ntn.source.id,
-          pageId,
-          pageUrl: String(page.url ?? rawPageInput),
-          databaseId: fromDatabase ? ntn.source.databaseId : undefined,
-          dataSourceId: fromDatabase ? ntn.source.dataSourceId : undefined,
-          lastEditedTime: meta.lastEditedTime,
-          statusValueAtImport: meta.statusValue,
-          statusProperty: ntn.source.fieldMapping.statusProperty,
-          statusPropertyType: ntn.source.fieldMapping.statusPropertyType ?? "status",
-        },
-        title: meta.title,
-        author: meta.author,
-        digest: meta.digest,
-        coverAssetId,
-        markdown: converted.markdown,
-        warnings,
-      });
-
-      return NextResponse.json({ draft }, { status: 201 });
+      const result = await importNotionDraft(ntn, client, pageId, rawPageInput, Boolean(body.fromDatabase), copyOfDraftId);
+      if ("existingDraft" in result) return duplicateResponse(result.existingDraft);
+      return NextResponse.json(result, { status: 201 });
     }
 
     return NextResponse.json({ error: `未知 Notion 操作: ${action}` }, { status: 400 });

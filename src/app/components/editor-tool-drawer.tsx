@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import type { RefObject } from "react";
 import { useEffect, useState } from "react";
 import {
@@ -7,13 +8,18 @@ import {
   FileSliders,
   Image as ImageIcon,
   Palette,
+  ScanText,
   Sparkles,
+  TextQuote,
   Upload,
   X,
 } from "lucide-react";
+import { getAiTaskAvailability } from "@/lib/ai-presets";
+import { LocalArticleAudit } from "./ai-audit-tab";
 import { StudioField } from "../workbench-ui";
 import { AiCopilotPane } from "./ai-copilot-pane";
 import { AiLayoutComposer } from "./ai-layout-composer";
+import { WritingPersonaPicker } from "./ai-persona-dialog";
 import type { MarkdownSelectionSnapshot } from "./markdown-editor-surface";
 import { PublishCheckPanel, type ThemeSummaryView } from "./preview-publish-pane";
 import { ThemeCardGallery } from "./theme-card-gallery";
@@ -26,7 +32,7 @@ import type {
   WechatAccountPublic,
 } from "@/lib/types";
 
-export type EditorToolTab = "meta" | "theme" | "check" | "ai";
+export type EditorToolTab = "meta" | "theme" | "check" | "proof" | "snippets" | "ai";
 
 export interface PendingQuickRewrite {
   id: number;
@@ -38,7 +44,9 @@ export interface PendingQuickRewrite {
 const TAB_META: Array<{ id: EditorToolTab; label: string; icon: typeof FileSliders }> = [
   { id: "meta", label: "文章信息", icon: FileSliders },
   { id: "theme", label: "主题", icon: Palette },
+  { id: "proof", label: "文字体检", icon: ScanText },
   { id: "check", label: "推稿检查", icon: ClipboardCheck },
+  { id: "snippets", label: "常用片段", icon: TextQuote },
   { id: "ai", label: "AI 副驾驶", icon: Sparkles },
 ];
 
@@ -50,13 +58,14 @@ const TAB_META: Array<{ id: EditorToolTab; label: string; icon: typeof FileSlide
  */
 export function EditorToolDrawer({
   isOpen,
-  activeTab,
+  activeTab: requestedTab,
   onSelectTab,
   onClose,
   activeDraft,
   dirty,
   themes,
   aiProviders,
+  canManagePersonas,
   selectedAccount,
   saveStatus,
   previewStats,
@@ -89,6 +98,7 @@ export function EditorToolDrawer({
   dirty: boolean;
   themes: ThemeSummaryView[];
   aiProviders: AiProviderPublic[];
+  canManagePersonas: boolean;
   selectedAccount?: WechatAccountPublic;
   saveStatus: string;
   previewStats?: { chars: number; bytes: number } | null;
@@ -113,6 +123,17 @@ export function EditorToolDrawer({
   onRetryWriteback: (operationId: string) => void;
   onNavigateSettings: (event: { preventDefault: () => void }) => void;
 }) {
+  const hasAi = aiProviders.some((provider) => provider.hasApiKey);
+  const canLayout = aiProviders.some((provider) =>
+    provider.hasApiKey && getAiTaskAvailability(provider, "layout_html") !== "incompatible"
+  );
+  const tabs = TAB_META.filter(({ id }) => {
+    if (id === "ai") return hasAi;
+    if (id === "snippets") return !hasAi && canManagePersonas;
+    return true;
+  });
+  const activeTab = tabs.some(({ id }) => id === requestedTab) ? requestedTab : "proof";
+  const [snippetId, setSnippetId] = useState("");
   const [aiLayout, setAiLayout] = useState(false);
 
   useEffect(() => {
@@ -133,7 +154,7 @@ export function EditorToolDrawer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isOpen, onClose]);
 
-  const activeHeading = TAB_META.find((t) => t.id === activeTab)?.label ?? "工具面板";
+  const activeHeading = tabs.find((t) => t.id === activeTab)?.label ?? "工具面板";
 
   return (
     <aside
@@ -158,13 +179,24 @@ export function EditorToolDrawer({
       </div>
 
       <div className="drawer-tabs" role="tablist" aria-label="工具切换">
-        {TAB_META.map(({ id, label, icon: Icon }) => (
+        {tabs.map(({ id, label, icon: Icon }, index) => (
           <button
             key={id}
             type="button"
             role="tab"
             className="drawer-tab-btn"
+            data-testid={id === "snippets" ? "tool-tab-snippets" : undefined}
             aria-selected={activeTab === id}
+            tabIndex={activeTab === id ? 0 : -1}
+            onKeyDown={(event) => {
+              const next = event.key === "ArrowRight" ? (index + 1) % tabs.length
+                : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
+                : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
+              if (next < 0) return;
+              event.preventDefault();
+              event.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
+              onSelectTab(tabs[next].id);
+            }}
             onClick={() => onSelectTab(id)}
           >
             <Icon size={13} aria-hidden="true" />
@@ -250,9 +282,41 @@ export function EditorToolDrawer({
           activeDraft={activeDraft}
           themes={themes}
           onPatchDraft={onPatchDraft}
-          onOpenLayout={() => { setAiLayout(true); onSelectTab("ai"); }}
+          onOpenLayout={canLayout ? () => { setAiLayout(true); onSelectTab("ai"); } : undefined}
           onInsertMotif={onInsertMotif}
         />
+      )}
+
+      {activeTab === "proof" && (
+        <div className="wb-panel-scroll space-y-3" data-testid="local-writing-tools">
+          <LocalArticleAudit key={activeDraft.id} activeDraft={activeDraft} onJumpToMarkdownLine={onJumpToMarkdownLine} />
+          <div className="creator-inline">
+            <button type="button" className="studio-button studio-button-small" onClick={() => onSelectTab("theme")}>
+              <Palette size={14} aria-hidden="true" /> 主题与图案
+            </button>
+            <button type="button" className="studio-button studio-button-small" onClick={() => onSelectTab("check")}>
+              <ClipboardCheck size={14} aria-hidden="true" /> 推稿检查
+            </button>
+          </div>
+          {!hasAi && <p className="studio-muted text-xs">
+            写作、排版和体检都不需要 AI。<Link className="underline" href="/settings#ai" onNavigate={onNavigateSettings}>可选：配置 AI</Link>
+          </p>}
+        </div>
+      )}
+
+      {activeTab === "snippets" && (
+        <div className="wb-panel-scroll space-y-3" data-testid="local-snippets">
+          <p className="studio-muted text-xs">片段保存在本机。选择或保存不会改稿，点击插入后才会修改正文。</p>
+          <div className="wb-list-surface">
+            <WritingPersonaPicker
+              localOnly
+              selectedId={snippetId}
+              onSelect={setSnippetId}
+              onInsert={onInsertPersonaSnippet}
+              canInsert={activeDraft.activeMode === "markdown"}
+            />
+          </div>
+        </div>
       )}
 
       {activeTab === "check" && (
@@ -272,19 +336,20 @@ export function EditorToolDrawer({
         />
       )}
 
-      {activeTab === "ai" && (
+      {activeTab === "ai" && hasAi && (
         <>
-          <div className="flex gap-2 px-3 py-2 border-b border-slate-200">
+          {canLayout && <div className="flex gap-2 px-3 py-2 border-b border-slate-200">
             <button type="button" className="studio-button studio-button-small" aria-pressed={!aiLayout}
               onClick={() => setAiLayout(false)}>单项任务</button>
             <button type="button" className="studio-button studio-button-small" aria-pressed={aiLayout}
               onClick={() => setAiLayout(true)}>排版方案</button>
-          </div>
-          {aiLayout ? (
+          </div>}
+          {canLayout && aiLayout ? (
             <AiLayoutComposer draft={activeDraft} dirty={dirty} providers={aiProviders}
               onApply={onApplyAiCandidate} onNavigateSettings={onNavigateSettings} />
           ) : (
             <AiCopilotPane
+              key={activeDraft.id}
               activeDraft={activeDraft}
               dirty={dirty}
               aiProviders={aiProviders}

@@ -296,6 +296,43 @@ export interface LocalDraft {
   updatedAt: string;
 }
 
+export type DraftSummary = Pick<LocalDraft,
+  "id" | "revision" | "title" | "author" | "digest" | "sourceType" | "coverAssetId" | "updatedAt"
+> & {
+  pinned: boolean;
+  category: string;
+  tags: string[];
+  trashedAt: string | null;
+  hasRecovery: boolean;
+};
+export type ImportedDraftLink = Pick<DraftSummary, "id" | "title" | "updatedAt"> & {
+  trashed?: boolean;
+};
+export type DraftSelection = Pick<DraftSummary, "id" | "revision">;
+export type DraftOperation = "rename" | "copy" | "pin" | "organize" | "trash" | "restore";
+
+export interface DraftSearch {
+  query: string;
+  source: "all" | "local" | "notion";
+  category?: string;
+  tag?: string;
+  trash?: boolean;
+  recent?: boolean;
+  page: number;
+  pageSize: number;
+}
+
+export interface DraftSummaryPage {
+  items: DraftSummary[];
+  trashCount: number;
+  categories: string[];
+  tags: string[];
+  total: number;
+  matching: number;
+  page: number;
+  pageSize: number;
+}
+
 export interface AssetRecord {
   id: string;
   draftId: string | null;

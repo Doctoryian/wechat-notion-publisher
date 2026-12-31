@@ -1,21 +1,20 @@
 "use client";
 
 import Link from "next/link";
+import type { ReactNode } from "react";
 import {
-  ArrowUpRight,
   Database,
   FolderOpen,
-  Image as ImageIcon,
   Loader2,
   Plus,
   RefreshCw,
-  Search,
   ShieldAlert,
   Smartphone,
+  X,
 } from "lucide-react";
 import { EmptyState, Segmented, StudioField } from "../workbench-ui";
 import type { OnlineWechatDraftItem } from "./publish-dialogs";
-import type { LocalDraft, NotionSourcePublic, WechatAccountPublic } from "@/lib/types";
+import type { ImportedDraftLink, NotionSourcePublic, WechatAccountPublic } from "@/lib/types";
 
 export interface NotionListItemView {
   pageId: string;
@@ -24,13 +23,8 @@ export interface NotionListItemView {
   statusValue: string;
   author: string;
   lastEditedTime: string;
+  existingDraft?: ImportedDraftLink;
 }
-
-const SOURCE_LABEL: Record<LocalDraft["sourceType"], string> = {
-  local: "本地",
-  notion_db: "Notion 数据源",
-  notion_page: "Notion 单页",
-};
 
 /**
  * Reused article library component serving `/drafts` (local search/filter, Notion import,
@@ -40,17 +34,10 @@ export function DraftLibraryPane({
   leftTab,
   onSelectLeftTab,
   bootstrapLoading,
-  bootstrapError,
+  draftTotal,
   creatingDraft,
-  drafts,
-  filteredDrafts,
-  activeDraftId,
-  draftQuery,
-  onDraftQueryChange,
-  draftSourceFilter,
-  onDraftSourceFilterChange,
   onCreateLocalDraft,
-  onSelectDraft,
+  children,
   notionSources,
   selectedNotionId,
   onSelectNotionId,
@@ -59,12 +46,16 @@ export function DraftLibraryPane({
   notionStatusFilter,
   onNotionStatusFilterChange,
   notionItems,
-  notionLoading,
+  notionActivity,
   notionListLoaded,
+  notionListError,
+  notionImportError,
+  onDismissImportError,
+  notionPageIndex,
   notionHasMore,
-  notionCursor,
   onLoadNotionList,
   onImportNotionPage,
+  onOpenExistingDraft,
   selectedAccount,
   onlineDrafts,
   onlineTotal,
@@ -77,17 +68,10 @@ export function DraftLibraryPane({
   leftTab: "local" | "notion" | "wechat";
   onSelectLeftTab: (tab: "local" | "notion" | "wechat") => void;
   bootstrapLoading: boolean;
-  bootstrapError: string;
+  draftTotal: number;
   creatingDraft: boolean;
-  drafts: LocalDraft[];
-  filteredDrafts: LocalDraft[];
-  activeDraftId?: string;
-  draftQuery: string;
-  onDraftQueryChange: (q: string) => void;
-  draftSourceFilter: "all" | "local" | "notion";
-  onDraftSourceFilterChange: (filter: "all" | "local" | "notion") => void;
   onCreateLocalDraft: () => void;
-  onSelectDraft: (draft: LocalDraft) => void;
+  children: ReactNode;
   notionSources: NotionSourcePublic[];
   selectedNotionId: string;
   onSelectNotionId: (id: string) => void;
@@ -96,12 +80,16 @@ export function DraftLibraryPane({
   notionStatusFilter: string;
   onNotionStatusFilterChange: (status: string) => void;
   notionItems: NotionListItemView[];
-  notionLoading: boolean;
+  notionActivity: "list" | "import" | null;
   notionListLoaded: boolean;
+  notionListError: { message: string; pageIndex: number } | null;
+  notionImportError: string;
+  onDismissImportError: () => void;
+  notionPageIndex: number;
   notionHasMore: boolean;
-  notionCursor: string | null;
-  onLoadNotionList: (cursor?: string) => void;
+  onLoadNotionList: (pageIndex?: number) => void;
   onImportNotionPage: (pageUrlOrId: string, fromDatabase: boolean) => void;
+  onOpenExistingDraft: (existing: ImportedDraftLink, pageId: string) => void;
   selectedAccount?: WechatAccountPublic;
   onlineDrafts: OnlineWechatDraftItem[];
   onlineTotal: number;
@@ -111,7 +99,10 @@ export function DraftLibraryPane({
   onlineLoaded: boolean;
   onLoadOnlineDrafts: (offset?: number) => void;
 }) {
-  const query = draftQuery.trim();
+  const notionSource = notionSources.find((source) => source.id === selectedNotionId);
+  const hasStatus = Boolean(notionSource?.fieldMapping.statusProperty?.trim());
+  const notionLoading = notionActivity !== null;
+  const readingList = notionActivity === "list";
 
   return (
     <section className="library-shell" aria-label="文章库">
@@ -121,152 +112,49 @@ export function DraftLibraryPane({
           current={leftTab}
           onSelect={onSelectLeftTab}
           items={[
-            { id: "local", label: `本地草稿 (${drafts.length})` },
+            { id: "local", label: `本地草稿 (${draftTotal})` },
             { id: "notion", label: "Notion 导入" },
             { id: "wechat", label: "线上草稿（只读）" },
           ]}
         />
 
         {leftTab === "local" && (
-          <div className="library-filters">
-            <div className="wb-search">
-              <Search size={15} aria-hidden="true" />
-              <input
-                type="search"
-                className="studio-control"
-                aria-label="搜索本地草稿"
-                placeholder="搜索标题、作者或摘要"
-                value={draftQuery}
-                onChange={(e) => onDraftQueryChange(e.target.value)}
-              />
-            </div>
-            <select
-              className="studio-control library-source-select"
-              aria-label="按来源筛选本地草稿"
-              value={draftSourceFilter}
-              onChange={(e) => {
-                const value = e.target.value;
-                if (value === "all" || value === "local" || value === "notion") {
-                  onDraftSourceFilterChange(value);
-                }
-              }}
-            >
-              <option value="all">全部来源</option>
-              <option value="local">本地新建</option>
-              <option value="notion">Notion 导入</option>
-            </select>
-            <button
-              type="button"
-              className="studio-button studio-button-primary"
-              disabled={bootstrapLoading || creatingDraft}
-              onClick={onCreateLocalDraft}
-            >
-              <Plus size={16} aria-hidden="true" /> 新建草稿
-            </button>
-          </div>
+          <button type="button" className="studio-button studio-button-primary"
+            disabled={creatingDraft} onClick={onCreateLocalDraft}>
+            <Plus size={16} aria-hidden="true" /> 新建草稿
+          </button>
         )}
       </div>
 
-      {leftTab === "local" && (
-        <div className="studio-card">
-          <div className="section-card-head">
-            <h2>本地草稿列表</h2>
-            <span className="studio-muted text-xs font-semibold" role="status">
-              {filteredDrafts.length} / {drafts.length} 篇
-            </span>
-          </div>
-          <div className="section-card-body">
-            {bootstrapLoading ? (
-              <p className="studio-note" role="status">
-                <Loader2 size={15} className="animate-spin" /> 正在读取本地稿件…
-              </p>
-            ) : filteredDrafts.length > 0 ? (
-              <div className="draft-row-list">
-                {filteredDrafts.map((d) => (
-                  <button
-                    key={d.id}
-                    type="button"
-                    className="draft-row-card"
-                    data-draft-id={d.id}
-                    aria-current={activeDraftId === d.id ? "true" : undefined}
-                    onClick={() => onSelectDraft(d)}
-                  >
-                    <div className="draft-row-main">
-                      <div className="draft-row-title">{d.title || "未命名文章"}</div>
-                      {d.digest && <div className="draft-row-digest">{d.digest}</div>}
-                      <div className="draft-row-meta">
-                        <span className="studio-badge">{SOURCE_LABEL[d.sourceType]}</span>
-                        <span>v{d.revision}</span>
-                        {d.author && <span>作者：{d.author}</span>}
-                        <span
-                          className="studio-badge"
-                          data-tone={d.coverAssetId ? "success" : "warn"}
-                        >
-                          <ImageIcon size={11} aria-hidden="true" />
-                          {d.coverAssetId ? "已设封面" : "未设封面"}
-                        </span>
-                        <time dateTime={d.updatedAt}>
-                          更新于 {d.updatedAt.slice(0, 16).replace("T", " ")}
-                        </time>
-                      </div>
-                    </div>
-                    <span className="studio-button studio-button-small shrink-0" aria-hidden="true">
-                      打开写作 <ArrowUpRight size={14} />
-                    </span>
-                  </button>
-                ))}
-              </div>
-            ) : !bootstrapError ? (
-              query || draftSourceFilter !== "all" ? (
-                <EmptyState icon={Search} title="没有匹配的稿件">
-                  <button
-                    type="button"
-                    className="studio-button studio-button-small"
-                    onClick={() => {
-                      onDraftQueryChange("");
-                      onDraftSourceFilterChange("all");
-                    }}
-                  >
-                    清除筛选
-                  </button>
-                </EmptyState>
-              ) : (
-                <EmptyState icon={FolderOpen} title="还没有本地稿件">
-                  <p className="mb-3">新建一篇 Markdown 草稿，或切换到「Notion 导入」拉取授权页面。</p>
-                  <button
-                    type="button"
-                    className="studio-button studio-button-primary"
-                    disabled={creatingDraft}
-                    onClick={onCreateLocalDraft}
-                  >
-                    <Plus size={15} aria-hidden="true" /> 新建本地 Markdown 草稿
-                  </button>
-                </EmptyState>
-              )
-            ) : null}
-          </div>
-        </div>
-      )}
+      {leftTab === "local" && children}
 
       {leftTab === "notion" && (
         <div className="studio-card">
           <div className="section-card-head">
             <h2>从 Notion 导入草稿</h2>
-            <Link href="/settings" className="studio-button studio-button-small">
+            <Link href="/settings#notion" className="studio-button studio-button-small">
               管理 Notion 来源
             </Link>
           </div>
-          <div className="section-card-body space-y-4">
-            {!notionSources.length ? (
+          <div className="section-card-body notion-browser">
+            {bootstrapLoading ? (
+              <p className="studio-muted text-sm" role="status">正在读取 Notion 来源…</p>
+            ) : !notionSources.length ? (
               <EmptyState icon={Database} title="未配置 Notion 来源">
                 <p className="mb-3">添加已授权的 Notion Integration Token 后即可导入页面。</p>
-                <Link className="studio-button studio-button-primary" href="/settings">
+                <Link className="studio-button studio-button-primary" href="/settings#notion">
                   前往连接设置
                 </Link>
               </EmptyState>
             ) : (
               <>
-                <div className="max-w-md">
+                <form
+                  className="notion-browser-toolbar"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    onLoadNotionList(notionPageIndex);
+                  }}
+                >
                   <StudioField label="Notion 来源">
                     <select
                       className="studio-control"
@@ -275,23 +163,39 @@ export function DraftLibraryPane({
                       onChange={(e) => onSelectNotionId(e.target.value)}
                     >
                       {notionSources.map((source) => (
-                        <option key={source.id} value={source.id}>
-                          {source.name}
-                        </option>
+                        <option key={source.id} value={source.id}>{source.name}</option>
                       ))}
                     </select>
                   </StudioField>
-                </div>
+                  <StudioField label="Notion 状态筛选">
+                    <input
+                      type="search"
+                      className="studio-control"
+                      value={notionStatusFilter}
+                      placeholder={hasStatus ? "状态值（留空查全部）" : "未配置状态字段"}
+                      disabled={notionLoading || !hasStatus}
+                      onChange={(e) => onNotionStatusFilterChange(e.target.value)}
+                    />
+                  </StudioField>
+                  <button
+                    type="submit"
+                    disabled={notionLoading || !selectedNotionId}
+                    className="studio-button studio-button-primary"
+                  >
+                    <RefreshCw size={14} className={readingList ? "animate-spin" : ""} aria-hidden="true" />
+                    {readingList ? "读取中…" : notionListLoaded ? "刷新本页" : "拉取列表"}
+                  </button>
+                </form>
 
-                <div className="grid gap-4 md:grid-cols-2">
+                <details className="notion-single-import">
+                  <summary>按链接或 ID 导入单页</summary>
                   <form
-                    className="wb-list-surface space-y-3"
+                    className="notion-single-import-form"
                     onSubmit={(e) => {
                       e.preventDefault();
                       onImportNotionPage(notionPageUrl, false);
                     }}
                   >
-                    <h3>按链接或 ID 导入单页</h3>
                     <StudioField label="Notion 页面链接或 ID">
                       <input
                         className="studio-control"
@@ -303,76 +207,118 @@ export function DraftLibraryPane({
                     <button
                       type="submit"
                       disabled={notionLoading || !selectedNotionId || !notionPageUrl.trim()}
-                      className="studio-button studio-button-primary studio-button-small"
+                      className="studio-button"
                     >
                       导入单页并打开写作
                     </button>
                   </form>
+                </details>
 
-                  <div className="wb-list-surface space-y-3">
-                    <h3>数据源列表</h3>
-                    <div className="flex flex-wrap items-end gap-2">
-                      <div className="flex-1 min-w-[160px]">
-                        <StudioField label="Notion 状态筛选">
-                          <input
-                            className="studio-control"
-                            value={notionStatusFilter}
-                            placeholder="状态值（留空查全部）"
-                            disabled={notionLoading}
-                            onChange={(e) => onNotionStatusFilterChange(e.target.value)}
-                          />
-                        </StudioField>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={notionLoading || !selectedNotionId}
-                        onClick={() => onLoadNotionList()}
-                        className="studio-button studio-button-small"
-                      >
-                        <RefreshCw size={14} aria-hidden="true" /> 拉取列表
-                      </button>
-                    </div>
-                    {notionLoading && (
-                      <p className="studio-muted text-xs" role="status">
-                        正在处理 Notion 请求…
-                      </p>
-                    )}
-                    {!notionLoading && notionListLoaded && !notionItems.length && (
-                      <p className="studio-muted text-xs">该条件下没有可导入页面。</p>
-                    )}
-                    <div>
-                      {notionItems.map((item) => (
-                        <div className="wb-source-row" key={item.pageId}>
-                          <div className="min-w-0">
-                            <div className="wb-draft-title" title={item.title}>
-                              {item.title}
-                            </div>
-                            <p>{item.statusValue || "无状态"}</p>
-                          </div>
-                          <button
-                            type="button"
-                            className="studio-button studio-button-small shrink-0"
-                            disabled={notionLoading}
-                            aria-label={`导入 ${item.title}`}
-                            onClick={() => onImportNotionPage(item.pageId, true)}
-                          >
-                            导入
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                    {notionHasMore && notionCursor && (
-                      <button
-                        type="button"
-                        className="studio-button studio-button-small"
-                        disabled={notionLoading}
-                        onClick={() => onLoadNotionList(notionCursor)}
-                      >
-                        加载下一页
-                      </button>
+                {notionActivity === "import" && (
+                  <p className="notion-import-progress studio-note" role="status">
+                    <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+                    正在将 Notion 页面导入本地草稿…
+                  </p>
+                )}
+                {notionImportError && (
+                  <div className="notion-import-error studio-note" role="alert" data-tone="danger">
+                    <p>导入提示：{notionImportError}</p>
+                    <button
+                      type="button"
+                      className="studio-button studio-button-small studio-icon-button"
+                      aria-label="关闭导入提示"
+                      onClick={onDismissImportError}
+                    >
+                      <X size={14} aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+
+                <section className="notion-list-panel" aria-label="Notion 数据源列表">
+                  <div className="notion-list-heading">
+                    <h3>
+                      数据源列表
+                      {notionListLoaded && <span className="studio-badge">{notionItems.length} 篇</span>}
+                    </h3>
+                    {notionListLoaded && (
+                      <nav className="notion-list-pager" aria-label="Notion 列表分页">
+                        <button
+                          type="button"
+                          className="studio-button studio-button-small"
+                          disabled={notionLoading || notionPageIndex === 0}
+                          onClick={() => onLoadNotionList(notionPageIndex - 1)}
+                        >
+                          上一页
+                        </button>
+                        <span role="status">第 {notionPageIndex + 1} 页</span>
+                        <button
+                          type="button"
+                          className="studio-button studio-button-small"
+                          disabled={notionLoading || !notionHasMore}
+                          onClick={() => onLoadNotionList(notionPageIndex + 1)}
+                        >
+                          下一页
+                        </button>
+                      </nav>
                     )}
                   </div>
-                </div>
+                  {readingList && <span className="sr-only" role="status">正在读取 Notion 列表…</span>}
+                  {notionListError && (
+                    <div className="notion-list-error studio-note" data-tone="danger" role="alert">
+                      <p>
+                        {notionListError.message}
+                        {notionListLoaded && ` 仍显示第 ${notionPageIndex + 1} 页的原有内容。`}
+                      </p>
+                      <button
+                        type="button"
+                        className="studio-button studio-button-small shrink-0"
+                        disabled={notionLoading}
+                        onClick={() => onLoadNotionList(notionListError.pageIndex)}
+                      >
+                        重试读取第 {notionListError.pageIndex + 1} 页
+                      </button>
+                    </div>
+                  )}
+                  <section
+                    key={notionPageIndex}
+                    className="notion-list-scroll"
+                    aria-label="Notion 文章列表"
+                    aria-busy={readingList}
+                    tabIndex={notionItems.length ? 0 : undefined}
+                  >
+                    {!notionListError && !notionItems.length && (
+                      <p className="notion-list-empty">
+                        {readingList ? "正在读取 Notion 列表…" : notionListLoaded
+                          ? "该条件下没有可导入页面。"
+                          : "点击「拉取列表」读取当前授权数据源。"}
+                      </p>
+                    )}
+                    {notionItems.map((item) => (
+                      <div className="wb-source-row" key={item.pageId}>
+                        <div className="wb-draft-title" title={item.title}>{item.title}</div>
+                        {item.statusValue && (
+                          <span className="studio-badge" title={item.statusValue}>{item.statusValue}</span>
+                        )}
+                        {item.lastEditedTime && (
+                          <time dateTime={item.lastEditedTime} title={item.lastEditedTime}>
+                            更新于 {item.lastEditedTime.slice(0, 10)}
+                          </time>
+                        )}
+                        <button
+                          type="button"
+                          className="studio-button studio-button-small shrink-0"
+                          disabled={notionLoading}
+                          aria-label={`导入 ${item.title}`}
+                          onClick={() => item.existingDraft
+                            ? onOpenExistingDraft(item.existingDraft, item.pageId)
+                            : onImportNotionPage(item.pageId, true)}
+                        >
+                          {item.existingDraft?.trashed ? "在回收站" : item.existingDraft ? "已导入 · 查看" : "导入"}
+                        </button>
+                      </div>
+                    ))}
+                  </section>
+                </section>
               </>
             )}
           </div>
@@ -398,7 +344,7 @@ export function DraftLibraryPane({
             {!selectedAccount ? (
               <EmptyState icon={Smartphone} title="未选择公众号">
                 <p className="mb-3">先在连接设置中添加公众号，再只读查询它的草稿箱。</p>
-                <Link href="/settings" className="studio-button studio-button-primary">
+                <Link href="/settings#wechat" className="studio-button studio-button-primary">
                   前往连接设置
                 </Link>
               </EmptyState>
@@ -408,7 +354,7 @@ export function DraftLibraryPane({
                   <ShieldAlert size={16} aria-hidden="true" />
                   <p>
                     当前查询账号：<strong>{selectedAccount.name}</strong>（{selectedAccount.appIdMasked}）。仅只读查询线上草稿箱，不修改、不删除。
-                    {onlineLoaded ? ` 当前共 ${onlineTotal} 条。` : ""}
+                    {onlineLoaded ? ` 当前共 ${onlineTotal} 条。` : " 点击「刷新」后才会访问微信。"}
                   </p>
                 </div>
                 {onlineLoading && (
@@ -424,7 +370,7 @@ export function DraftLibraryPane({
                 {!onlineLoading && !onlineError && onlineLoaded && !onlineDrafts.length && (
                   <EmptyState icon={FolderOpen} title="本页没有线上草稿" />
                 )}
-                <div className="draft-row-list">
+                <div className="draft-row-list creator-online-list">
                   {onlineDrafts.map((item) => (
                     <div key={item.media_id} className="wb-list-surface min-w-0">
                       <div className="wb-draft-title">

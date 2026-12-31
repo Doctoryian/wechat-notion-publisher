@@ -5,6 +5,9 @@ import {
   deleteAiProvider,
   deleteNotionSource,
   deleteWechatAccount,
+  getCreatorPreferences,
+  getNotionSourceWithToken,
+  saveCreatorPreferences,
   getWechatAccountCredentials,
   listAiProviders,
   listCustomThemes,
@@ -23,6 +26,7 @@ import { isDesktopCredentialsOnly } from "@/lib/env-isolation";
 import { isDesktopProduct } from "@/lib/desktop-mode";
 import { redactSecrets, validateLocalRequest } from "@/lib/security";
 import { getConfiguredAiModelRoles, normalizeAiTaskRole } from "@/lib/ai-presets";
+import { classifyNotionError, createOfficialNotionAdapter } from "@/lib/notion";
 import { BUILTIN_THEMES } from "@/lib/themes-builtin";
 import {
   clearWechatTokenCache,
@@ -30,21 +34,17 @@ import {
 } from "@/lib/wechat";
 
 const DESKTOP_PRODUCT_SETTINGS = new Set([
-  "upsert_wechat", "delete_wechat", "check_wechat_read",
-  "upsert_notion", "delete_notion", "upsert_ai_provider", "delete_ai_provider",
+  "upsert_wechat", "delete_wechat", "check_wechat_read", "update_preferences",
+  "upsert_notion", "delete_notion", "check_notion_read", "upsert_ai_provider", "delete_ai_provider",
 ]);
 
-/**
- * Strict full same-origin check (scheme + host + port) scoped ONLY to the A3
- * `check_wechat_read` action so a different port on the same loopback host
- * cannot trigger outbound WeChat calls even with a valid CSRF token.
- */
+/** Only explicit, same-origin actions may initiate connection diagnostics. */
 function validateExactSameOriginForReadCheck(req: NextRequest): NextResponse | null {
   const originHeader = req.headers.get("origin");
   const hostHeader = req.headers.get("host");
   if (!originHeader || !hostHeader) {
     return NextResponse.json(
-      { error: "仅允许同源页面触发公众号只读检测（缺少 Origin 或 Host）。" },
+      { error: "仅允许同源页面触发只读检测（缺少 Origin 或 Host）。" },
       { status: 403 }
     );
   }
@@ -61,7 +61,7 @@ function validateExactSameOriginForReadCheck(req: NextRequest): NextResponse | n
       normPort(originUrl) !== normPort(expectedUrl)
     ) {
       return NextResponse.json(
-        { error: "拒绝非同源（含同机不同端口）触发公众号只读检测。" },
+        { error: "拒绝非同源（含同机不同端口）触发只读检测。" },
         { status: 403 }
       );
     }
@@ -83,6 +83,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       desktopCredentialsOnly: isDesktopCredentialsOnly(),
       desktopProduct,
+      creatorPreferences: getCreatorPreferences(),
       wechatAccounts: listWechatAccounts(),
       notionSources: listNotionSources(),
       aiProviders: listAiProviders(),
@@ -133,6 +134,10 @@ export async function POST(req: NextRequest) {
     }
     if (isDesktopProduct() && !DESKTOP_PRODUCT_SETTINGS.has(action)) {
       return NextResponse.json({ error: "本机桌面工作台不开放脚本授权或此设置操作。" }, { status: 403 });
+    }
+
+    if (action === "update_preferences") {
+      return NextResponse.json({ creatorPreferences: saveCreatorPreferences(body.patch) });
     }
 
     if (action === "upsert_wechat") {
@@ -224,6 +229,34 @@ export async function POST(req: NextRequest) {
         checkApplied: commitRes.applied,
         ...(commitRes.applied ? {} : { discardedReason: commitRes.reason }),
       });
+    }
+
+    if (action === "check_notion_read") {
+      const invalid = validateExactSameOriginForReadCheck(req);
+      if (invalid) return invalid;
+      const id = String(body.sourceId ?? "");
+      const current = getNotionSourceWithToken(id);
+      if (!current || (!current.source.databaseId && !current.source.dataSourceId)) {
+        return NextResponse.json({ error: "请先保存有效的 Notion 密钥与库链接，或填写数据源 ID。" }, { status: 400 });
+      }
+      try {
+        const client = createOfficialNotionAdapter(current.token);
+        if (!client.queryDataSource) throw new Error("当前版本不支持读取。");
+        await client.queryDataSource({ databaseId: current.source.databaseId,
+          dataSourceId: current.source.dataSourceId, pageSize: 1 });
+        const latest = getNotionSourceWithToken(id);
+        if (!latest || latest.source.updatedAt !== current.source.updatedAt || latest.token !== current.token) {
+          return NextResponse.json({ error: "连接已变更，请用新配置重新检测。" }, { status: 409 });
+        }
+        return NextResponse.json({ readable: true });
+      } catch (error) {
+        const kind = classifyNotionError(error).kind;
+        const hint = kind === "not_found_or_unauthorized" ? "请核对令牌所属工作区，并在 Notion 的内容访问权限中添加目标数据库。"
+          : kind === "multi_data_source" ? "该库包含多个数据源。请在高级设置中指定目标 Data Source ID。"
+          : kind === "network" ? "未能连接 Notion，请检查本机网络、代理或防火墙后重试。"
+          : "读取失败，请核对数据库链接、授权范围及只读权限后重试。";
+        return NextResponse.json({ error: hint }, { status: 400 });
+      }
     }
 
     if (action === "upsert_notion") {

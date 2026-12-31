@@ -2,28 +2,44 @@
 
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { ClipboardList, X } from "lucide-react";
 import {
   DraftLibraryPane,
   type NotionListItemView,
 } from "../components/draft-library-pane";
 import type { OnlineWechatDraftItem } from "../components/publish-dialogs";
 import { StudioShellHeader } from "../components/studio-shell";
+import { PublishingLog } from "../components/publishing-log";
+import { clearDraftScroll, DraftList } from "../components/draft-list";
+import { NotionImportDialog } from "../components/notion-import-dialog";
+import { useDailyBackup, useDraftLibrary } from "../components/use-draft-library";
+import { EMPTY_SEARCH, lastNotionSource, libraryAction, preferredAccount, readView, remember, rememberView, type LibraryTab } from "@/lib/draft-library";
+import type { CreatorPreferences } from "@/lib/creator-preferences";
 import { apiJson } from "@/lib/client-api";
 import type {
-  LocalDraft,
+  DraftSummary,
+  ImportedDraftLink,
   NotionSourcePublic,
   WechatAccountPublic,
 } from "@/lib/types";
 
+type NotionPage = { items: NotionListItemView[]; index: number; cursors: (string | null)[] };
+// Short-lived, in-memory only. A different source or changed connection cannot reuse these rows.
+let cachedNotion: { source: string; updatedAt: string; page: NotionPage; status: string } | null = null;
+
 export default function DraftsLibraryPage() {
   const router = useRouter();
+  const [showLog, setShowLog] = useState(false);
   const [accounts, setAccounts] = useState<WechatAccountPublic[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState("");
   const [notionSources, setNotionSources] = useState<NotionSourcePublic[]>([]);
   const [selectedNotionId, setSelectedNotionId] = useState("");
-  const [drafts, setDrafts] = useState<LocalDraft[]>([]);
-  const [desktopProduct, setDesktopProduct] = useState(false);
+  const library = useDraftLibrary();
+  const { setReady, setSearch, ready, search } = library;
+  const initialized = useRef(false);
+  const bootRequest = useRef(0);
+  const [backupEnabled, setBackupEnabled] = useState(false);
+  const backupError = useDailyBackup(backupEnabled && Boolean(library.result?.total));
 
   const [bootstrapLoading, setBootstrapLoading] = useState(true);
   const [bootstrapError, setBootstrapError] = useState("");
@@ -32,19 +48,21 @@ export default function DraftsLibraryPage() {
     type: "info" | "success" | "error";
     text: string;
   } | null>(null);
-
-  const [leftTab, setLeftTab] = useState<"local" | "notion" | "wechat">("local");
-  const [draftQuery, setDraftQuery] = useState("");
-  const [draftSourceFilter, setDraftSourceFilter] = useState<"all" | "local" | "notion">("all");
+  const [duplicate, setDuplicate] = useState<{
+    draft: ImportedDraftLink; input: string; fromDatabase: boolean;
+  } | null>(null);
+  const [leftTab, setLeftTab] = useState<LibraryTab>("local");
 
   // Notion browser state
   const [notionStatusFilter, setNotionStatusFilter] = useState("");
-  const [notionItems, setNotionItems] = useState<NotionListItemView[]>([]);
-  const [notionCursor, setNotionCursor] = useState<string | null>(null);
-  const [notionHasMore, setNotionHasMore] = useState(false);
+  const [notionPage, setNotionPage] = useState<NotionPage | null>(null);
   const [notionPageUrl, setNotionPageUrl] = useState("");
-  const [notionLoading, setNotionLoading] = useState(false);
-  const [notionListLoaded, setNotionListLoaded] = useState(false);
+  const [notionActivity, setNotionActivity] = useState<"list" | "import" | null>(null);
+  const [notionListError, setNotionListError] = useState<{
+    message: string;
+    pageIndex: number;
+  } | null>(null);
+  const [notionImportError, setNotionImportError] = useState("");
 
   // Online WeChat draft box (read-only)
   const [onlineDrafts, setOnlineDrafts] = useState<OnlineWechatDraftItem[]>([]);
@@ -54,66 +72,116 @@ export default function DraftsLibraryPage() {
   const [onlineError, setOnlineError] = useState("");
   const [onlineLoaded, setOnlineLoaded] = useState(false);
   const onlineRequestRef = useRef(0);
+  const notionListRequestRef = useRef(0);
   const mountedRef = useRef(true);
   const navEpochRef = useRef(0);
   const leftTabRef = useRef<"local" | "notion" | "wechat">("local");
-
-  useEffect(() => {
-    leftTabRef.current = leftTab;
-  }, [leftTab]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       navEpochRef.current += 1;
+      notionListRequestRef.current += 1;
     };
   }, []);
 
   const loadBootstrap = useCallback(async () => {
     setBootstrapLoading(true);
     setBootstrapError("");
-    const [settingsRes, draftsRes] = await Promise.all([
-      apiJson<{
-        wechatAccounts: WechatAccountPublic[];
-        notionSources: NotionSourcePublic[];
-        desktopProduct?: boolean;
-      }>("/api/settings").catch(() => null),
-      apiJson<{ drafts: LocalDraft[] }>("/api/drafts").catch(() => null),
-    ]);
+    const request = ++bootRequest.current;
+    const settingsRes = await apiJson<{
+      wechatAccounts: WechatAccountPublic[];
+      notionSources: NotionSourcePublic[];
+      creatorPreferences?: CreatorPreferences;
+    }>("/api/settings").catch(() => null);
+    if (!mountedRef.current || request !== bootRequest.current) return;
 
     if (settingsRes?.ok) {
-      setDesktopProduct(settingsRes.data.desktopProduct === true);
-      setAccounts(settingsRes.data.wechatAccounts);
-      setNotionSources(settingsRes.data.notionSources);
-      if (settingsRes.data.wechatAccounts.length > 0) {
-        const def =
-          settingsRes.data.wechatAccounts.find((a) => a.isDefault) ??
-          settingsRes.data.wechatAccounts[0];
-        setSelectedAccountId((prev) => prev || def.id);
+      const { wechatAccounts, notionSources: sources, creatorPreferences } = settingsRes.data;
+      setAccounts(wechatAccounts);
+      setNotionSources(sources);
+      setSelectedAccountId(preferredAccount(wechatAccounts)?.id ?? "");
+      const source = sources.find((item) => item.id === lastNotionSource()) ?? sources[0];
+      setSelectedNotionId(source?.id ?? "");
+      setBackupEnabled(creatorPreferences?.autoBackup !== false);
+      if (source && cachedNotion?.source === source.id && cachedNotion.updatedAt === source.updatedAt) {
+        setNotionPage(cachedNotion.page);
+        setNotionStatusFilter(cachedNotion.status);
       }
-      if (settingsRes.data.notionSources.length > 0) {
-        setSelectedNotionId((prev) => prev || settingsRes.data.notionSources[0].id);
+    } else {
+      setBootstrapError("未能读取连接设置。仍可使用本地文章库。");
+    }
+    if (!initialized.current) {
+      const saved = readView(settingsRes?.data?.creatorPreferences?.pageSize ?? 10);
+      if (saved.reset) {
+        clearDraftScroll();
+        // Consume the explicit “全部文章” intent once. Back/reload must restore later filters.
+        window.history.replaceState(window.history.state, "", "/drafts?tab=local");
       }
-    }
-    if (draftsRes?.ok) {
-      setDrafts(draftsRes.data.drafts);
-    }
-    if (!settingsRes?.ok || !draftsRes?.ok) {
-      setBootstrapError("文章库数据未加载完整，请重试读取本机稿件与配置。");
+      leftTabRef.current = saved.tab;
+      setLeftTab(saved.tab);
+      setSearch(saved.search);
+      setReady(true);
+      initialized.current = true;
     }
     setBootstrapLoading(false);
-  }, []);
+  }, [setReady, setSearch]);
 
+  useEffect(() => { void loadBootstrap(); }, [loadBootstrap]);
   useEffect(() => {
-    void loadBootstrap();
-    if (typeof window !== "undefined") {
-      const tab = new URLSearchParams(window.location.search).get("tab");
-      if (tab === "notion" || tab === "wechat") {
-        setLeftTab(tab);
+    if (ready) rememberView(leftTab, search);
+  }, [ready, leftTab, search]);
+
+  // Reconcile the current ten cached links against SQLite only. Never reload
+  // Notion on tab/focus; a changed source invalidates its in-memory page.
+  useEffect(() => {
+    if (leftTab !== "notion" || !selectedNotionId) return;
+    const source = notionSources.find((item) => item.id === selectedNotionId);
+    let active = true;
+    let epoch = 0;
+    async function refreshLinks() {
+      const cache = cachedNotion;
+      if (!source || !cache || cache.source !== source.id || cache.updatedAt !== source.updatedAt) return;
+      const page = cache.page;
+      const request = ++epoch;
+      const current = () => active && epoch === request && cachedNotion === cache && cache.page === page;
+      try {
+        const { links } = await libraryAction<{ links: Record<string, ImportedDraftLink> }>("local_notion_links", {
+          sourceId: source.id, updatedAt: source.updatedAt, pageIds: page.items.map((item) => item.pageId),
+        });
+        if (!current()) return;
+        cache.page = { ...page, items: page.items.map((item) => ({ ...item, existingDraft: links[item.pageId] })) };
+        setNotionPage(cache.page);
+        setDuplicate((choice) => {
+          if (!choice?.fromDatabase || !page.items.some((item) => item.pageId === choice.input)) return choice;
+          return links[choice.input] ? { ...choice, draft: links[choice.input] } : null;
+        });
+      } catch {
+        if (!current()) return;
+        cachedNotion = null;
+        setNotionPage(null);
+        setDuplicate(null);
+        setNotionImportError("未能重新核对本机关联，请刷新页面，确认来源后重新拉取。");
       }
     }
-  }, [loadBootstrap]);
+    void refreshLinks();
+    window.addEventListener("focus", refreshLinks);
+    return () => { active = false; window.removeEventListener("focus", refreshLinks); };
+  }, [leftTab, selectedNotionId, notionSources]);
+
+  function selectTab(tab: LibraryTab) {
+    navEpochRef.current += 1;
+    leftTabRef.current = tab;
+    setLeftTab(tab);
+    setDuplicate(null);
+    if (window.location.search) window.history.replaceState(window.history.state, "", "/drafts");
+  }
+
+  function openDraft(id: string) {
+    navEpochRef.current += 1;
+    router.push("/editor/" + encodeURIComponent(id));
+  }
 
   async function handleCreateLocalDraft() {
     if (creatingDraft) return;
@@ -121,15 +189,10 @@ export default function DraftsLibraryPage() {
     setCreatingDraft(true);
     setStatusBanner(null);
     try {
-      const res = await apiJson<{ draft?: LocalDraft; error?: string }>("/api/drafts", {
+      const res = await apiJson<{ draft?: DraftSummary; error?: string }>("/api/drafts", {
         method: "POST",
         body: JSON.stringify({
-          title: "未命名公众号文章",
-          markdown:
-            "# 文章标题\n\n在这里编写或粘贴 Markdown 内容。\n\n> 支持引用、列表、代码块、表格和图片。\n",
-          themeId: "wechat-green",
-          themePrimaryColor: "#07c160",
-          themeFontSize: 15,
+          action: "create_blank",
         }),
       }).catch(() => null);
       if (!mountedRef.current || window.location.pathname !== "/drafts") {
@@ -143,7 +206,7 @@ export default function DraftsLibraryPage() {
         return;
       }
       const created = res.data.draft;
-      setDrafts((prev) => (prev.some((d) => d.id === created.id) ? prev : [created, ...prev]));
+      library.refresh();
       if (navEpochRef.current === reqEpoch) {
         router.push(`/editor/${encodeURIComponent(created.id)}`);
       } else {
@@ -159,9 +222,13 @@ export default function DraftsLibraryPage() {
     }
   }
 
-  async function loadNotionList(cursor?: string) {
-    if (!selectedNotionId) return;
-    setNotionLoading(true);
+  async function loadNotionList(pageIndex = 0) {
+    if (!selectedNotionId || notionActivity || pageIndex < 0) return;
+    const cursor = notionPage?.cursors[pageIndex];
+    if (pageIndex > 0 && !cursor) return;
+    const request = ++notionListRequestRef.current;
+    setNotionActivity("list");
+    setNotionListError(null);
     const res = await apiJson<{
       items?: NotionListItemView[];
       hasMore?: boolean;
@@ -176,31 +243,46 @@ export default function DraftsLibraryPage() {
         startCursor: cursor,
       }),
     }).catch(() => null);
-    setNotionLoading(false);
+    if (!mountedRef.current || request !== notionListRequestRef.current) return;
+    setNotionActivity(null);
     if (!res?.ok) {
-      setStatusBanner({ type: "error", text: res?.data.error ?? "读取 Notion 数据源失败" });
+      setNotionListError({
+        pageIndex,
+        message: res?.data?.error || "未收到工作台的列表响应，请检查本机服务后重试。",
+      });
       return;
     }
-    setNotionItems((prev) =>
-      cursor ? [...prev, ...(res.data.items ?? [])] : (res.data.items ?? [])
-    );
-    setNotionListLoaded(true);
-    setNotionHasMore(Boolean(res.data.hasMore));
-    setNotionCursor(res.data.nextCursor ?? null);
+    const { items, hasMore, nextCursor } = res.data ?? {};
+    // Refresh and backward navigation can reuse a future cursor, but never an ancestor.
+    const cursors = notionPage?.cursors.slice(0, pageIndex + 1) ?? [null];
+    if (!Array.isArray(items) || typeof hasMore !== "boolean" ||
+        (hasMore && (typeof nextCursor !== "string" || !nextCursor.trim() || cursors.includes(nextCursor)))) {
+      setNotionListError({ pageIndex, message: "列表分页信息异常，请重新拉取。" });
+      return;
+    }
+    // Only commit the new rows and cursor trail together, after a successful read.
+    if (hasMore && nextCursor) cursors.push(nextCursor);
+    const page = { items, index: pageIndex, cursors };
+    setNotionPage(page);
+    const source = notionSources.find((s) => s.id === selectedNotionId);
+    if (source) cachedNotion = { source: source.id, updatedAt: source.updatedAt, page, status: notionStatusFilter };
   }
 
-  async function importNotionPage(pageUrlOrId: string, fromDatabase: boolean) {
-    if (!selectedNotionId || !pageUrlOrId.trim()) return;
+  async function importNotionPage(pageUrlOrId: string, fromDatabase: boolean, copyOfDraftId?: string) {
+    if (!selectedNotionId || !pageUrlOrId.trim() || notionActivity) return;
     const reqEpoch = ++navEpochRef.current;
-    setNotionLoading(true);
+    setNotionActivity("import");
+    setNotionImportError("");
+    setDuplicate(null);
     setStatusBanner(null);
-    const res = await apiJson<{ draft?: LocalDraft; error?: string }>("/api/notion", {
+    const res = await apiJson<{ draft?: DraftSummary; existingDraft?: ImportedDraftLink; error?: string }>("/api/notion", {
       method: "POST",
       body: JSON.stringify({
         action: "import_page",
         sourceId: selectedNotionId,
         pageUrlOrId,
         fromDatabase,
+        ...(copyOfDraftId ? { copyOfDraftId } : {}),
       }),
     }).catch(() => null);
 
@@ -210,16 +292,35 @@ export default function DraftsLibraryPage() {
       return;
     }
 
-    setNotionLoading(false);
-    if (!res?.ok || !res.data.draft) {
-      setStatusBanner({
-        type: "error",
-        text: res?.data.error ?? "未能确认 Notion 导入结果。",
-      });
+    setNotionActivity(null);
+    if (res?.status === 409 && res.data?.existingDraft) {
+      if (navEpochRef.current === reqEpoch && leftTabRef.current === "notion") {
+        setDuplicate({ draft: res.data.existingDraft, input: pageUrlOrId, fromDatabase });
+      } else {
+        setStatusBanner({ type: "info", text: "该 Notion 页面已有本地稿件，未重复导入。" });
+      }
+      return;
+    }
+    if (!res?.ok || !res.data?.draft) {
+      const message = res?.data?.error || "未能确认导入结果，请先查看本地草稿，避免重复导入。";
+      if (leftTabRef.current === "notion") {
+        setNotionImportError(message);
+      } else {
+        setStatusBanner({ type: "error", text: `Notion 导入提示：${message}` });
+      }
       return;
     }
     const created = res.data.draft;
-    setDrafts((prev) => (prev.some((d) => d.id === created.id) ? prev : [created, ...prev]));
+    setDuplicate(null);
+    if (!copyOfDraftId && notionPage && cachedNotion?.source === selectedNotionId) {
+      const page = { ...notionPage, items: notionPage.items.map((item) =>
+        item.pageId === pageUrlOrId ? { ...item, existingDraft: {
+          id: created.id, title: created.title, updatedAt: created.updatedAt,
+        } } : item) };
+      cachedNotion.page = page;
+      setNotionPage(page);
+    }
+    library.refresh();
     if (navEpochRef.current === reqEpoch && leftTabRef.current === "notion") {
       router.push(`/editor/${encodeURIComponent(created.id)}`);
     } else {
@@ -231,10 +332,13 @@ export default function DraftsLibraryPage() {
   }
 
   function resetNotionList() {
-    setNotionItems([]);
-    setNotionListLoaded(false);
-    setNotionHasMore(false);
-    setNotionCursor(null);
+    cachedNotion = null;
+    setDuplicate(null);
+    notionListRequestRef.current += 1;
+    setNotionPage(null);
+    setNotionListError(null);
+    setNotionImportError("");
+    setNotionActivity(null);
   }
 
   const loadOnlineWechatDrafts = useCallback(
@@ -264,15 +368,10 @@ export default function DraftsLibraryPage() {
     [selectedAccountId]
   );
 
-  useEffect(() => {
-    if (!desktopProduct && leftTab === "wechat" && selectedAccountId && !onlineLoaded && !onlineLoading) {
-      void loadOnlineWechatDrafts(0, selectedAccountId);
-    }
-  }, [desktopProduct, leftTab, selectedAccountId, onlineLoaded, onlineLoading, loadOnlineWechatDrafts]);
-
   function changeAccount(accountId: string) {
     if (accountId === selectedAccountId) return;
     onlineRequestRef.current += 1;
+    remember("wxpub_account", accountId);
     setSelectedAccountId(accountId);
     setOnlineDrafts([]);
     setOnlineTotal(0);
@@ -280,19 +379,8 @@ export default function DraftsLibraryPage() {
     setOnlineError("");
     setOnlineLoading(false);
     setOnlineLoaded(false);
-    if (!desktopProduct && leftTab === "wechat") void loadOnlineWechatDrafts(0, accountId);
   }
 
-  const query = draftQuery.trim().toLocaleLowerCase();
-  const filteredDrafts = drafts.filter(
-    (draft) =>
-      (draftSourceFilter === "all" ||
-        (draftSourceFilter === "local") === (draft.sourceType === "local")) &&
-      (!query ||
-        [draft.title, draft.author, draft.digest].some((value) =>
-          value.toLocaleLowerCase().includes(query)
-        ))
-  );
   const selectedAccount = accounts.find((a) => a.id === selectedAccountId);
 
   return (
@@ -302,7 +390,7 @@ export default function DraftsLibraryPage() {
         onNavigate={() => {
           navEpochRef.current += 1;
         }}
-        rightSlot={
+        rightSlot={accounts.length > 0 &&
           <label className="studio-target">
             <span>公众号</span>
             <select
@@ -310,11 +398,7 @@ export default function DraftsLibraryPage() {
               className="studio-control"
               value={selectedAccountId}
               onChange={(e) => changeAccount(e.target.value)}
-              disabled={!accounts.length}
             >
-              {!accounts.length && (
-                <option value="">{bootstrapLoading ? "读取中…" : "未配置公众号"}</option>
-              )}
               {accounts.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.name}（{a.appIdMasked}）
@@ -331,15 +415,20 @@ export default function DraftsLibraryPage() {
             <h1>文章库</h1>
             <p>搜索与筛选本地草稿、导入 Notion 页面，或只读查看线上草稿箱。</p>
           </div>
+          <button type="button" className="studio-button studio-button-small" onClick={() => { navEpochRef.current += 1; setShowLog(true); }}><ClipboardList size={16} />推稿记录</button>
         </header>
 
+        {backupError && <p className="studio-note mb-3" data-tone="warning" role="alert">{backupError}</p>}
         {bootstrapError && (
           <div className="studio-note mb-4 items-center justify-between" data-tone="danger" role="alert">
             <span>{bootstrapError}</span>
             <button
               type="button"
               className="studio-button studio-button-small"
-              onClick={() => void loadBootstrap()}
+              onClick={() => {
+                void loadBootstrap();
+                library.refresh();
+              }}
             >
               重试读取
             </button>
@@ -366,31 +455,18 @@ export default function DraftsLibraryPage() {
 
         <DraftLibraryPane
           leftTab={leftTab}
-          onSelectLeftTab={(tab) => {
-            navEpochRef.current += 1;
-            setLeftTab(tab);
-            if (tab === "wechat" && selectedAccountId && !onlineLoaded && !onlineLoading) {
-              void loadOnlineWechatDrafts(0, selectedAccountId);
-            }
-          }}
+          onSelectLeftTab={selectTab}
           bootstrapLoading={bootstrapLoading}
-          bootstrapError={bootstrapError}
           creatingDraft={creatingDraft}
-          drafts={drafts}
-          filteredDrafts={filteredDrafts}
-          draftQuery={draftQuery}
-          onDraftQueryChange={setDraftQuery}
-          draftSourceFilter={draftSourceFilter}
-          onDraftSourceFilterChange={setDraftSourceFilter}
+          draftTotal={library.result?.total ?? 0}
           onCreateLocalDraft={() => void handleCreateLocalDraft()}
-          onSelectDraft={(d) => {
-            navEpochRef.current += 1;
-            router.push(`/editor/${encodeURIComponent(d.id)}`);
-          }}
           notionSources={notionSources}
           selectedNotionId={selectedNotionId}
           onSelectNotionId={(id) => {
+            remember("wxpub_notion", id);
             setSelectedNotionId(id);
+            setNotionPageUrl("");
+            setNotionStatusFilter("");
             resetNotionList();
           }}
           notionPageUrl={notionPageUrl}
@@ -400,13 +476,17 @@ export default function DraftsLibraryPage() {
             setNotionStatusFilter(val);
             resetNotionList();
           }}
-          notionItems={notionItems}
-          notionLoading={notionLoading}
-          notionListLoaded={notionListLoaded}
-          notionHasMore={notionHasMore}
-          notionCursor={notionCursor}
-          onLoadNotionList={(cursor) => void loadNotionList(cursor)}
+          notionItems={notionPage?.items ?? []}
+          notionActivity={notionActivity}
+          notionListLoaded={notionPage !== null}
+          notionListError={notionListError}
+          notionImportError={notionImportError}
+          onDismissImportError={() => setNotionImportError("")}
+          notionPageIndex={notionPage?.index ?? 0}
+          notionHasMore={Boolean(notionPage?.cursors[notionPage.index + 1])}
+          onLoadNotionList={(pageIndex) => void loadNotionList(pageIndex)}
           onImportNotionPage={(urlOrId, fromDb) => void importNotionPage(urlOrId, fromDb)}
+          onOpenExistingDraft={(draft, input) => setDuplicate({ draft, input, fromDatabase: true })}
           selectedAccount={selectedAccount}
           onlineDrafts={onlineDrafts}
           onlineTotal={onlineTotal}
@@ -415,7 +495,17 @@ export default function DraftsLibraryPage() {
           onlineError={onlineError}
           onlineLoaded={onlineLoaded}
           onLoadOnlineDrafts={(offset) => void loadOnlineWechatDrafts(offset)}
-        />
+        >
+          <DraftList library={library} onOpen={openDraft} onCreate={() => void handleCreateLocalDraft()} creating={creatingDraft} />
+        </DraftLibraryPane>
+        {showLog && <PublishingLog accounts={accounts} onClose={() => setShowLog(false)} onNavigate={() => { navEpochRef.current += 1; }} />}
+        {duplicate && <NotionImportDialog draft={duplicate.draft} onCancel={() => setDuplicate(null)}
+          onOpen={() => {
+            if (!duplicate.draft.trashed) return openDraft(duplicate.draft.id);
+            selectTab("local");
+            setSearch({ ...EMPTY_SEARCH, pageSize: search.pageSize, trash: true, query: duplicate.draft.title });
+          }}
+          onCopy={() => void importNotionPage(duplicate.input, duplicate.fromDatabase, duplicate.draft.id)} />}
       </main>
     </div>
   );

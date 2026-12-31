@@ -12,6 +12,10 @@
  *   node scripts/verify-a1-browser.mjs --mode=baseline --out-dir=<dir>
  *   node scripts/verify-a1-browser.mjs --mode=a1 --out-dir=<dir>
  *   node scripts/verify-a1-browser.mjs --mode=audit-ai --out-dir=<dir>
+ *   node scripts/verify-a1-browser.mjs --mode=notion-list --out-dir=<dir>
+ *   node scripts/verify-a1-browser.mjs --mode=creator --out-dir=<dir>
+ *   node scripts/verify-a1-browser.mjs --mode=local-writing --out-dir=<dir>
+ *   node scripts/verify-a1-browser.mjs --mode=local-snippets --out-dir=<dir>
  */
 
 import assert from "node:assert/strict";
@@ -43,8 +47,9 @@ function parseArgs(argv) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-if (invokedDirectly && !["baseline", "a1", "audit-ai"].includes(opts.mode)) {
-  console.error(`Unsupported --mode=${opts.mode}. Use --mode=baseline, --mode=a1 or --mode=audit-ai.`);
+const modes = ["baseline", "a1", "audit-ai", "notion-list", "creator", "local-writing", "local-snippets"];
+if (invokedDirectly && !modes.includes(opts.mode)) {
+  console.error(`Unsupported --mode=${opts.mode}. Available modes: ${modes.join(", ")}.`);
   process.exit(1);
 }
 
@@ -374,10 +379,15 @@ function startMockPlatformServer() {
     draftAddCalls: 0,
     draftListCalls: 0,
     notionPageRetrieveCalls: 0,
+    notionListReads: 0,
     notionWritebackCalls: 0,
     aiCalls: 0,
   };
   let notionDelayMs = 0;
+  const notionQuerySizes = [];
+  let pagedNotionList = false;
+  let dropReads = 0;
+  let loopCursorOnce = false;
   let origin = "";
 
   const notionPages = new Map([
@@ -454,13 +464,17 @@ function startMockPlatformServer() {
       // OpenAI-compatible AI mock endpoint
       if (url.startsWith("/v1/chat/completions")) {
         stats.aiCalls += 1;
-        const isLayout = Buffer.concat(chunks).toString().includes("微信公众号 HTML 排版专家");
+        const task = Buffer.concat(chunks).toString();
+        const isLayout = task.includes("微信公众号 HTML 排版专家");
+        const isTitle = task.includes("微信公众号标题与摘要顾问");
         res.end(
           JSON.stringify({
             choices: [
               {
                 message: {
-                  content: isLayout
+                  content: isTitle
+                    ? JSON.stringify({ titles: ["春日河岸", "春日河岸", "窗边的风"], digest: "春日札记" })
+                    : isLayout
                     ? '<section><h2 style="color:#2d644a">隔离 AI 排版方案</h2><p>题图与排版由用户确认。</p></section>'
                     : "# 微信公众号排版与多账号草稿箱安全推稿实战指南\n\n（AI 润色候选）在内容生产流程中，先完成素材本地落盘与沙箱预览校验，再由人工确认进入目标公众号草稿箱。\n\n## 一、核心安全检查点\n\n> 缺图自动阻断，未知回执绝不自动重发，确保每一篇稿件可控可查。",
                 },
@@ -479,6 +493,48 @@ function startMockPlatformServer() {
       // Notion API mock endpoints (v1/data_sources/.../query, v1/pages, v1/blocks/.../children)
       const dsQueryMatch = url.match(/^\/v1\/data_sources\/([^/?]+)\/query/);
       if (dsQueryMatch && method === "POST") {
+        const requestBody = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        notionQuerySizes.push(requestBody.page_size);
+        if (pagedNotionList) {
+          stats.notionListReads += 1;
+          if (dropReads > 0) {
+            dropReads -= 1;
+            res.destroy();
+            return;
+          }
+          const cursors = [undefined, "notion-list-page-2", "notion-list-page-3"];
+          const page = cursors.indexOf(requestBody.start_cursor);
+          if (page < 0 || requestBody.page_size !== 10) {
+            res.writeHead(400).end(JSON.stringify({ code: "validation_error", message: "Invalid page request" }));
+            return;
+          }
+          const empty = requestBody.filter?.status?.equals === "未匹配";
+          const loop = loopCursorOnce && page === 2;
+          if (loop) loopCursorOnce = false;
+          const start = page * 10 + 1;
+          const count = empty ? 0 : page === 2 ? 3 : 10;
+          const results = Array.from({ length: count }, (_, offset) => {
+            const index = start + offset;
+            const id = `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+            return {
+              id,
+              url: `https://www.notion.so/${id.replace(/-/g, "")}`,
+              last_edited_time: "2026-11-27T01:00:00.000Z",
+              properties: {
+                Name: { type: "title", title: [{ plain_text: index === 4
+                  ? "长标题排版检查：".repeat(12)
+                  : `Notion 长列表第 ${String(index).padStart(2, "0")} 篇` }] },
+                Status: { type: "status", status: { name: index % 3 ? "待排版" : "" } },
+              },
+            };
+          });
+          res.end(JSON.stringify({
+            results,
+            has_more: !empty && (page < 2 || loop),
+            next_cursor: empty ? null : loop ? cursors[1] : cursors[page + 1] ?? null,
+          }));
+          return;
+        }
         const corePid = "11111111-1111-1111-1111-111111111111";
         const coreRec = notionPages.get(corePid);
         res.end(
@@ -524,14 +580,16 @@ function startMockPlatformServer() {
       if (pageMatch) {
         const pid = normalizePageId(pageMatch[1]);
         const record = notionPages.get(pid);
+        if (method === "GET") {
+          stats.notionPageRetrieveCalls += 1;
+          if (notionDelayMs > 0) await sleep(notionDelayMs);
+        }
         if (!record) {
           res.statusCode = 404;
           res.end(JSON.stringify({ object: "error", status: 404, code: "object_not_found" }));
           return;
         }
         if (method === "GET") {
-          stats.notionPageRetrieveCalls += 1;
-          if (notionDelayMs > 0) await sleep(notionDelayMs);
           res.end(
             JSON.stringify({
               id: pid,
@@ -619,9 +677,19 @@ function startMockPlatformServer() {
       resolve({
         server,
         stats,
+        notionQuerySizes,
         origin,
         setNotionDelay(ms) {
           notionDelayMs = ms;
+        },
+        setPagedNotionList(enabled) {
+          pagedNotionList = enabled;
+        },
+        dropNotionReads(count) {
+          dropReads = count;
+        },
+        loopNextNotionCursor() {
+          loopCursorOnce = true;
         },
         resetPublishCounters() {
           stats.coverUploadCalls = 0;
@@ -948,7 +1016,9 @@ async function verifyAuditEditor(cdp, baseUrl, mock, seeded) {
   console.log("AUDIT_HTML_PASS: highlighting, formatting undo and line/column navigation");
 
   await cdp.evalJs(`document.querySelector('[data-testid="tool-trigger-theme"]').click()`);
-  await cdp.waitFor(`Boolean(document.querySelector('[data-testid="insert-static-motif"]'))`, 5000, "motifs visible");
+  await cdp.waitFor(`Boolean(document.querySelector('[data-testid="show-motifs"]'))`, 5000, "motif switch available");
+  await cdp.evalJs(`document.querySelector('[data-testid="show-motifs"]').click()`);
+  await cdp.waitFor(`Boolean(document.querySelector('[data-testid="insert-static-motif"]')?.getClientRects().length)`, 5000, "motifs visible");
   assert.equal(await cdp.evalJs(`document.querySelector('[data-testid="theme-card-tech-blue"]').disabled`), true);
   assert.equal(await cdp.evalJs(`document.querySelector('[data-testid="theme-motifs"] svg').getAttribute('role')`), "img");
   await cdp.evalJs(`document.querySelector('[aria-label="HTML 精修源码编辑器"]').focus()`);
@@ -1029,6 +1099,51 @@ async function verifyAuditEditor(cdp, baseUrl, mock, seeded) {
   await cdp.evalJs(`document.querySelector('[data-testid="save-draft-btn"]').click()`);
   await cdp.waitFor(`document.querySelector('[data-testid="save-status"]')?.textContent?.includes('已保存')`, 8000, "restored draft saved");
   assert.equal((await (await fetch(`${baseUrl}/api/drafts/${draftId}`)).json()).draft.htmlRefined, baseline.htmlRefined);
+
+  // A hidden Markdown source must not add phantom findings to the HTML tab badge.
+  const beforeReview = mock.stats.aiCalls;
+  const probe = await request("/api/drafts", "POST", { title: "窗前随笔", markdown: "必须转发这篇文章。" });
+  assert.equal(probe.status, 201);
+  const { draft } = await probe.json();
+  await cdp.setViewport(1440, 900);
+  await cdp.goto(`${baseUrl}/editor/${draft.id}`);
+  await cdp.waitFor(`!!document.querySelector('[data-testid="tool-trigger-ai"]')`, 10000, "review probe ready");
+  await cdp.evalJs(`document.querySelector('[data-testid="tool-trigger-ai"]').click()`);
+  await cdp.waitFor(`!!document.querySelector('[data-testid="ai-tab-audit"]')`, 5000, "audit trigger");
+  await cdp.evalJs(`document.querySelector('[data-testid="ai-tab-audit"]').click()`);
+  const expectReview = async (count) => {
+    await cdp.waitFor(`document.querySelector('[data-testid="local-article-audit"]')?.innerText.includes('共 ${count} 项')`,
+      5000, "visible local checks: " + count);
+    const badge = await cdp.evalJs(`document.querySelector('[data-testid="ai-tab-audit"] .studio-counter')?.textContent ?? null`);
+    assert.equal(badge, count ? String(count) : null);
+  };
+  const switchMode = (mode) => cdp.evalJs(`[...document.querySelectorAll('.editor-cmdbar .studio-segmented button')]
+    .find(b => b.textContent.trim() === ${JSON.stringify(mode)}).click()`);
+  await expectReview(1);
+  await switchMode("HTML 精修");
+  await cdp.waitFor(`Boolean(${inspect}?.fullDoc)`, 8000, "generated HTML source");
+  await expectReview(0);
+  await cdp.screenshot(path.join(opts.outDir, "audit-html-count.png"));
+  await switchMode("Markdown");
+  await expectReview(1);
+  assert.equal(await cdp.getMarkdownDoc(), draft.markdown);
+  assert.equal(mock.stats.aiCalls, beforeReview, "the local counter must not consult a model");
+  console.log("AUDIT_COUNT_PASS: badge and list both 1 → 0 → 1 in Markdown → HTML → Markdown, no AI call");
+
+  await cdp.waitFor(`document.querySelector('[data-testid="save-status"]')?.textContent.includes('已保存到本机')`,
+    8000, "mode switch saved before explicit title generation");
+  await cdp.evalJs(`document.querySelector('[data-testid="ai-tab-quick"]').click()`);
+  await cdp.waitFor(`!!document.querySelector('[aria-label="选择 AI 任务"]')`, 5000, "AI task picker");
+  await select("选择 AI 任务", "title_digest");
+  await cdp.evalJs(`[...document.querySelectorAll('[data-testid="ai-copilot-pane"] button')].find(b=>b.textContent.includes('生成候选')).click()`);
+  await cdp.waitFor(`document.querySelector('[data-testid="ai-candidate-card"]')?.innerText.includes('春日河岸')`, 8000, "title options");
+  const titles = await cdp.evalJs(`[...document.querySelectorAll('[data-testid="ai-candidate-card"] .wb-operation-card .font-medium')].map(n=>n.textContent)`);
+  assert.deepEqual(titles, ["春日河岸", "窗边的风"]);
+  assert.equal(mock.stats.aiCalls, beforeReview + 1);
+  const unchanged = (await (await fetch(`${baseUrl}/api/drafts/${draft.id}`)).json()).draft;
+  assert.equal(unchanged.title, draft.title);
+  assert.equal(unchanged.markdown, draft.markdown);
+  console.log("AUDIT_TITLES_PASS: duplicate alternatives shown once, no automatic change to title or article");
 }
 
 async function main() {
@@ -1074,11 +1189,15 @@ async function main() {
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
+        // Component and model downloads are browser-level traffic, outside the page CDP filter.
+        "--disable-component-update",
+        "--disable-features=OptimizationHints,OptimizationGuideModelDownloading,OptimizationGuideModelExecution",
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE [::1]",
         `--remote-debugging-port=${cdpPort}`,
         `--user-data-dir=${profileDir}`,
         "about:blank",
       ],
-      { stdio: "ignore" }
+      { stdio: "ignore", env: buildCleanIsolatedEnv({}) }
     );
 
     let wsUrl = "";
@@ -1108,17 +1227,50 @@ async function main() {
     // Active browser outbound blocker via CDP Fetch (blocks any non-loopback HTTP(S) request)
     const externalRequests = [];
     let failDraftGetUrl = "";
+    let failNotionListOnce = false;
+    let failThemeSampleOnce = false;
+    let failPersonaReadOnce = opts.mode === "local-snippets";
     let delayCreateDraftMs = 0;
     await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
     cdp.on("Fetch.requestPaused", async (params) => {
       const reqUrl = params?.request?.url || "";
       try {
+        if (failPersonaReadOnce && reqUrl === baseUrl + "/api/ai/personas" && params.request.method === "GET") {
+          failPersonaReadOnce = false;
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId: params.requestId, responseCode: 503,
+            responseHeaders: [{ name: "content-type", value: "application/json" }],
+            body: Buffer.from(JSON.stringify({ error: "模拟本机片段暂时不可读" })).toString("base64"),
+          });
+          return;
+        }
         if (failDraftGetUrl && reqUrl === failDraftGetUrl && params.request.method === "GET") {
           await cdp.send("Fetch.fulfillRequest", {
             requestId: params.requestId,
             responseCode: 500,
             responseHeaders: [{ name: "content-type", value: "application/json" }],
             body: Buffer.from(JSON.stringify({ error: "模拟本机读取失败" })).toString("base64"),
+          });
+          return;
+        }
+        if (failThemeSampleOnce && reqUrl === baseUrl + "/api/render" && params.request.method === "POST" &&
+            params.request.postData?.includes("主题样稿标题") && params.request.postData.includes("tech-blue")) {
+          failThemeSampleOnce = false;
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId: params.requestId,
+            responseCode: 503,
+            responseHeaders: [{ name: "content-type", value: "application/json" }],
+            body: Buffer.from(JSON.stringify({ error: "模拟单张主题样稿读取失败" })).toString("base64"),
+          });
+          return;
+        }
+        if (failNotionListOnce && reqUrl === `${baseUrl}/api/notion` && params.request.method === "POST") {
+          failNotionListOnce = false;
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId: params.requestId,
+            responseCode: 503,
+            responseHeaders: [{ name: "content-type", value: "application/json" }],
+            body: Buffer.from(JSON.stringify({ error: "模拟 Notion 列表读取失败" })).toString("base64"),
           });
           return;
         }
@@ -1191,7 +1343,170 @@ async function main() {
       assert.equal(mock.stats.uploadCalls, 0);
       assert.equal(mock.stats.draftAddCalls, 0);
       assert.equal(mock.stats.notionWritebackCalls, 0);
-      console.log(`AUDIT_BROWSER_PASS: 5 checks; mock aiCalls=${mock.stats.aiCalls}; externalRequests=0 WeChat writes=0 Notion writebacks=0`);
+      console.log(`AUDIT_BROWSER_PASS: 7 checks; mock aiCalls=${mock.stats.aiCalls}; externalRequests=0 WeChat writes=0 Notion writebacks=0`);
+      return;
+    }
+
+    if (["creator", "local-writing", "local-snippets"].includes(opts.mode)) {
+      const localOnly = opts.mode !== "creator";
+      // A genuinely empty database, not a preconfigured app whose model happens to be idle.
+      const seeded = localOnly ? { csrf: await getCsrf(baseUrl) } : await seedSyntheticDataset(baseUrl, mock.origin);
+      const { verifyCreator } = await import("./verify-creator-browser.mjs");
+      const count = await verifyCreator({
+        cdp, baseUrl, seeded, mock, outDir: opts.outDir, dataDir, localOnly, snippetsOnly: opts.mode === "local-snippets",
+        failNextThemeSample: () => { failThemeSampleOnce = true; },
+      });
+      assert.equal(failThemeSampleOnce, false);
+      assert.equal(failPersonaReadOnce, false);
+      if (localOnly) {
+        assert.equal(mock.stats.notionListReads, 0);
+        assert.equal(mock.stats.notionPageRetrieveCalls, 0);
+        assert.equal(mock.stats.coverUploadCalls, 0);
+      }
+      assert.equal(externalRequests.length, 0);
+      assert.equal(mock.stats.uploadCalls, 0);
+      assert.equal(mock.stats.draftAddCalls, 0);
+      assert.equal(mock.stats.notionWritebackCalls, 0);
+      assert.equal(mock.stats.aiCalls, 0);
+      const label = opts.mode.replaceAll("-", "_").toUpperCase();
+      console.log(`${label}_BROWSER_PASS: checks=${count} externalRequests=0 uploads=0 draftAdd=0 writeback=0 aiCalls=0`);
+      return;
+    }
+
+    if (opts.mode === "notion-list") {
+      await seedSyntheticDataset(baseUrl, mock.origin);
+      mock.setPagedNotionList(true);
+      mock.resetPublishCounters();
+      await cdp.setViewport(1440, 900);
+      await cdp.goto(`${baseUrl}/drafts?tab=notion`);
+      const load = ".notion-browser-toolbar button";
+      const retry = ".notion-list-error button";
+      const next = ".notion-list-pager button:last-child";
+      const prev = ".notion-list-pager button:first-child";
+      const click = (selector) => cdp.evalJs(`document.querySelector(${JSON.stringify(selector)}).click()`);
+      const waitPage = (page, count) => cdp.waitFor(`
+        document.querySelector('.notion-list-pager span')?.innerText.includes('第 ${page} 页') &&
+        document.querySelectorAll('.notion-list-scroll .wb-source-row').length === ${count} &&
+        !document.querySelector('.notion-list-error') &&
+        document.querySelector('.notion-list-scroll')?.ariaBusy === 'false'
+      `, 10000, `Notion page ${page} with ${count} items`);
+      await cdp.waitFor(`document.querySelector('.notion-browser-toolbar button:enabled')`, 10000, "Notion source loaded");
+
+      failNotionListOnce = true;
+      await click(load);
+      await cdp.waitFor(`document.querySelector('.notion-list-error button')?.innerText.includes('第 1 页')`, 6000, "first page failed");
+      mock.dropNotionReads(1);
+      await click(retry);
+      await waitPage(1, 10);
+      assert.equal(mock.stats.notionListReads, 2, "transport interruption recovered after exactly one auto-retry");
+      assert.equal(await cdp.evalJs(`(() => {
+        const region = document.querySelector('section.notion-list-scroll[aria-label="Notion 文章列表"]');
+        if (!region || region.tabIndex !== 0) return false;
+        region.focus({ preventScroll: true });
+        const focused = document.activeElement === region;
+        region.blur();
+        return focused;
+      })()`), true, "the named article region is keyboard focusable");
+
+      for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]]) {
+        await cdp.setViewport(width, height);
+        const metrics = await cdp.evalJs(`(() => {
+          const list = document.querySelector('.notion-list-scroll');
+          const bounds = list.getBoundingClientRect();
+          const pager = document.querySelector('.notion-list-pager').getBoundingClientRect();
+          const toolbar = document.querySelector('.notion-browser-toolbar').getBoundingClientRect();
+          const rows = [...list.querySelectorAll('.wb-source-row')].filter(row => {
+            const rect = row.getBoundingClientRect();
+            return rect.top >= bounds.top && rect.bottom <= Math.min(innerHeight, bounds.bottom);
+          });
+          return {
+            height: list.clientHeight, scrollHeight: list.scrollHeight, visibleRows: rows.length,
+            overflow: Math.max(list.scrollWidth - list.clientWidth, document.documentElement.scrollWidth - innerWidth),
+            pagerVisible: pager.top >= 0 && pager.bottom <= Math.min(innerHeight, bounds.top),
+            toolbarHeight: toolbar.height, pageOverflow: document.documentElement.scrollHeight - innerHeight,
+          };
+        })()`);
+        console.log("Notion layout", width, height, metrics);
+        await cdp.screenshot(path.join(opts.outDir, `notion-list-${width}x${height}.png`));
+        assert.ok(metrics.height <= (width < 520 ? 340 : 460) && metrics.scrollHeight > metrics.height);
+        assert.ok(metrics.overflow <= 1, "no horizontal overflow in the document or list");
+        assert.ok(metrics.pagerVisible && metrics.toolbarHeight <= 145, "compact controls and pager visible above results");
+        assert.ok(metrics.visibleRows >= (width === 1440 ? 6 : 3), "articles visible without scrolling the page");
+        assert.ok(metrics.pageOverflow <= 1, "normal list view scrolls inside the list only");
+      }
+
+      await cdp.setViewport(1440, 900);
+      const scroll = "document.querySelector('.notion-list-scroll').scrollTop";
+      const position = await cdp.evalJs(`(() => { ${scroll} = 60; return ${scroll}; })()`);
+      assert.ok(position > 0, "first page was scrolled");
+      mock.dropNotionReads(2);
+      await click(next);
+      await cdp.waitFor(`document.querySelector('.notion-list-error')?.innerText.includes('检查网络连接')`, 8000, "interrupted next page");
+      assert.equal(mock.stats.notionListReads, 4, "no repeated auto retry loop");
+      assert.equal(await cdp.evalJs(scroll), position, "failed page change retains scroll position");
+      assert.equal(await cdp.evalJs(`document.querySelectorAll('.wb-source-row').length`), 10);
+      assert.equal(await cdp.evalJs(`document.querySelector('.notion-list-pager').innerText.includes('第 1 页')`), true);
+      assert.match(await cdp.evalJs(`document.querySelector('.notion-list-error button').innerText`), /第 2 页/);
+      await cdp.screenshot(path.join(opts.outDir, "notion-list-retry.png"));
+
+      // The synthetic list entries have no page in the mock; importing one returns a 404.
+      await click(".wb-source-row button");
+      await cdp.waitFor(`document.querySelector('.notion-import-error') && document.querySelector('.notion-list-error')`, 6000, "read and import notices are distinct");
+      await click(retry);
+      await waitPage(2, 10);
+      assert.equal(await cdp.evalJs(scroll), 0, "second full page starts at the top");
+      assert.equal(await cdp.evalJs(`Boolean(document.querySelector('.notion-import-error'))`), true);
+      assert.equal(mock.stats.notionPageRetrieveCalls, 1, "retrying page 2 must not retry an import");
+      await click(".notion-import-error button");
+      assert.match(await cdp.evalJs(`document.querySelector('.wb-draft-title').innerText`), /第 11 篇/);
+      assert.equal(await cdp.evalJs(`document.querySelector('.notion-list-scroll').innerText.includes('Notion 长列表第 01 篇')`), false);
+      const readsBeforeRefresh = mock.stats.notionListReads;
+      await click(load);
+      await waitPage(2, 10);
+      assert.equal(mock.stats.notionListReads, readsBeforeRefresh + 1, "refreshing page 2 keeps the current cursor");
+      mock.loopNextNotionCursor();
+      await click(next);
+      await cdp.waitFor(`document.querySelector('.notion-list-error')?.innerText.includes('分页信息异常')`, 6000, "reject cyclic cursor");
+      assert.match(await cdp.evalJs(`document.querySelector('.notion-list-pager span').innerText`), /第 2 页/);
+      assert.match(await cdp.evalJs(`document.querySelector('.wb-draft-title').innerText`), /第 11 篇/);
+      await click(retry);
+      await waitPage(3, 3);
+      assert.equal(await cdp.evalJs(`document.querySelector('.notion-list-pager button:last-child').disabled`), true);
+      await click(prev);
+      await waitPage(2, 10);
+      assert.match(await cdp.evalJs(`document.querySelector('.wb-draft-title').innerText`), /第 11 篇/);
+      await click(prev);
+      await waitPage(1, 10);
+      assert.equal(await cdp.evalJs(`document.querySelector('.notion-list-pager button:first-child').disabled`), true);
+
+      await click(next);
+      await waitPage(2, 10);
+      mock.setNotionDelay(800);
+      await click(".wb-source-row button");
+      await cdp.waitFor(`document.querySelector('.notion-import-progress')`, 3000, "import before changing tabs");
+      await click(".library-toolbar .studio-segmented-items button:first-child");
+      await cdp.waitFor(`document.querySelector('[data-draft-id]') &&
+        document.querySelector('.studio-note[data-tone="danger"]')?.innerText.includes('Notion 导入')`, 6000, "late import failure on local tab");
+      assert.equal(await cdp.evalJs(`location.pathname`), "/drafts");
+      assert.equal(mock.stats.notionPageRetrieveCalls, 2, "late failure is not retried");
+      mock.setNotionDelay(0);
+      await click('.studio-note button[aria-label="关闭通知"]');
+      await click(".library-toolbar .studio-segmented-items button:nth-child(2)");
+      await waitPage(2, 10);
+      await cdp.evalJs(`(() => {
+        const input = document.querySelector('.notion-browser-toolbar input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '未匹配');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await cdp.waitFor(`!document.querySelector('.notion-list-pager, .wb-source-row')`, 5000, "filter clears old page");
+      await click(load);
+      await waitPage(1, 0);
+      assert.match(await cdp.evalJs(`document.querySelector('.notion-list-empty').innerText`), /没有可导入/);
+      assert.equal(externalRequests.length, 0);
+      assert.equal(mock.stats.uploadCalls, 0);
+      assert.equal(mock.stats.draftAddCalls, 0);
+      assert.equal(mock.stats.notionWritebackCalls, 0);
+      console.log("NOTION_LIST_BROWSER_PASS: bounded scroll, retry, refresh, cursor cycle, late import failure, filter reset; externalRequests=0; writes=0");
       return;
     }
 
@@ -1542,7 +1857,9 @@ async function main() {
       const tab = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Notion 导入'));
       if (tab) tab.click();
     })()`);
-    await cdp.waitFor(`Boolean(document.querySelector('input[placeholder*="Notion 页面链接"]'))`, 6000, "Notion import form visible");
+    await cdp.waitFor(`document.querySelector('.notion-single-import summary')`, 6000, "single-page disclosure ready");
+    await cdp.evalJs(`document.querySelector('.notion-single-import summary').click()`);
+    await cdp.waitFor(`document.querySelector('.notion-single-import input')?.getClientRects().length`, 6000, "single-page form expanded");
     await cdp.evalJs(`(() => {
       const input = document.querySelector('input[placeholder*="Notion 页面链接"]');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -1554,7 +1871,7 @@ async function main() {
       if (btn) btn.click();
     })()`);
     // Immediately switch to Local tab & click Draft B while the 900ms Notion import is still in flight!
-    await sleep(120);
+    await cdp.waitFor(`document.querySelector('.notion-import-progress') && document.querySelector('.notion-list-scroll').ariaBusy === 'false'`, 2500, "import is not presented as list loading");
     await cdp.evalJs(`(() => {
       const tab = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('本地草稿'));
       if (tab) tab.click();

@@ -1,9 +1,13 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Package')]
 param(
+    [Parameter(Mandatory=$true,ParameterSetName='List')][switch]$ListBuilds,
+    [Parameter(ParameterSetName='Package')][string]$WebBuildRoot,
+    [Parameter(ParameterSetName='Package')]
     [string]$InputsDirectory,
+    [Parameter(ParameterSetName='Package')]
     [ValidatePattern('\A(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\z')]
     [string]$CandidateVersion,
-    [switch]$ForSigning
+    [Parameter(ParameterSetName='Package')][switch]$ForSigning
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,7 +22,27 @@ if ($ForSigning -and $PSBoundParameters.ContainsKey('CandidateVersion')) {
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 $desktop = Join-Path $repo 'desktop'
 $out = Join-Path $repo 'out'
+$releaseBase = Join-Path $out 'desktop-builds'
+if ($ListBuilds) {
+    if (-not (Test-Path -LiteralPath $releaseBase -PathType Container)) { return }
+    foreach ($entry in (Get-ChildItem -LiteralPath $releaseBase -Directory | Sort-Object Name -Descending)) {
+        if ($entry.Name -cnotmatch '\A[0-9]{8}-[0-9]{6}-[a-f0-9]{6}\z' -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        $id = $entry.Name
+        try {
+            $meta = Get-Content -LiteralPath (Join-Path $entry.FullName 'build.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+            $exe = @(Get-ChildItem -LiteralPath $entry.FullName -File -Filter '*-Setup.exe')
+            if ($exe.Count -ne 1 -or $exe[0].Name -cne $meta.installer -or ($exe[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Installer missing or ambiguous.'
+            }
+            [pscustomobject]@{ RunId=$id; Version=$meta.version; Profile=$meta.profile; InstallerBytes=$exe[0].Length; RecordedSha256=$meta.sha256 }
+        } catch { Write-Warning "Missing or inconsistent build: $id" }
+    }
+    return
+}
 if (-not $InputsDirectory) { $InputsDirectory = Join-Path $out 'desktop-build-inputs' }
+if (-not (Test-Path -LiteralPath $InputsDirectory -PathType Container)) {
+    throw "Missing offline inputs. Pass -InputsDirectory 'D:\offline\desktop-build-inputs' with node, downloads and cache/electron-builder. No parent directory is searched. Expected: $InputsDirectory"
+}
 $inputs = (Resolve-Path -LiteralPath $InputsDirectory).ProviderPath
 $pins = Get-Content -LiteralPath (Join-Path $desktop 'runtime-inputs.json') -Raw | ConvertFrom-Json
 $package = Get-Content -LiteralPath (Join-Path $desktop 'package.json') -Raw | ConvertFrom-Json
@@ -71,13 +95,48 @@ function Copy-PackagingTree([string]$From, [string]$To) {
 
 function Invoke-PackagingStep([string]$Name, [string]$Program, [string[]]$Arguments) {
     Write-Information ">> $Name" -InformationAction Continue
+    if (-not (Test-Path -LiteralPath $Program -PathType Leaf)) { throw "Missing executable for $Name" }
+    $log = Join-Path $logs "$Name.log"
     # Windows PowerShell can wrap native stderr as ErrorRecord; the exit code is authoritative.
     $ErrorActionPreference = 'Continue'
-    & $Program @Arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $logs "$Name.log")
+    & $Program @Arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -ErrorAction Stop
     $code = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
+    if ($null -eq $code) { throw "$Name did not return an exit code." }
+    Add-Content -LiteralPath $log -Value "$Name exit=$code"
+    $steps[$Name] = $code
     Write-Information "$Name exit=$code" -InformationAction Continue
     if ($code -ne 0) { throw "$Name failed with exit $code. See $logs" }
+}
+
+function Get-WebStage([string]$Root) {
+    # Next persists its compilation path. Do not edit its generated code or module maps.
+    $hint = 'Pass -WebBuildRoot with a short existing neutral local directory outside the checkout and user profile, e.g. D:\build.'
+    if (!$Root -or $Root -notmatch '\A[A-Za-z]:[\\/]' -or !(Test-Path -LiteralPath $Root -PathType Container)) { throw $hint }
+    $entry = Get-Item -LiteralPath $Root -Force
+    $target = Join-Path $entry.FullName "web-$runId"
+    if ($target.Length -gt 65 -or $target -notmatch '\A[A-Za-z]:\\[A-Za-z0-9 _\\.-]+\z' -or
+        [IO.DriveInfo]::new($entry.Root.FullName).DriveType -ne 'Fixed' -or (Test-Path -LiteralPath $target)) { throw $hint }
+    foreach ($privateRoot in $repo, $env:USERPROFILE, $inputs) {
+        if ($privateRoot -and $target.StartsWith($privateRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw $hint }
+    }
+    while ($entry) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw $hint }
+        $entry = $entry.Parent
+    }
+    return $target
+}
+
+function Get-SourceIdentity {
+    $identity = [ordered]@{ commit=$null; dirty=$null }
+    $git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (!$git -or !(Test-Path -LiteralPath (Join-Path $repo '.git'))) { return $identity }
+    $identity.commit = & $git.Source --no-optional-locks -c core.fsmonitor=false -C $repo rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot identify source revision.' }
+    $changes = & $git.Source --no-optional-locks -c core.fsmonitor=false -C $repo status --porcelain --untracked-files=normal
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot determine local source changes.' }
+    $identity.dirty = [bool]$changes
+    return $identity
 }
 
 $nodeInput = Join-Path $inputs 'node/node.exe'
@@ -110,15 +169,23 @@ if (Test-Path -LiteralPath (Join-Path $repo 'src/middleware.ts')) {
     throw 'The desktop middleware must not be installed in the ordinary web source.'
 }
 $npm = (Get-Command npm.cmd -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$buildNode = Join-Path (Split-Path $npm -Parent) 'node.exe'
+if (!(Test-Path -LiteralPath $buildNode -PathType Leaf)) { throw 'Expected node.exe next to the offline npm.cmd.' }
+$checker = Join-Path $PSScriptRoot 'desktop-package-check.mjs'
+$identity = Get-SourceIdentity
+$steps = [ordered]@{}
 $robocopy = Join-Path $env:SystemRoot 'System32/robocopy.exe'
 $runId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 $workBase = Join-Path $out 'desktop-build-work'
-$releaseBase = Join-Path $out 'desktop-builds'
+$web = if ($CandidateVersion -or $WebBuildRoot) {
+    if (!$WebBuildRoot) { $WebBuildRoot = $env:TEMP }
+    Get-WebStage -Root $WebBuildRoot
+} else { Join-Path $workBase "$runId/web" }
 foreach ($dir in $out, $workBase, $releaseBase) { New-WorkDirectory $dir }
 $work = Join-Path $workBase $runId
 $release = Join-Path $releaseBase $runId
 if ((Test-Path -LiteralPath $work) -or (Test-Path -LiteralPath $release)) { throw 'Packaging directory already exists.' }
-$web = Join-Path $work 'web'
+$snapshot = Join-Path $work 'web'
 $shell = Join-Path $work 'shell'
 $downloads = Join-Path $work 'downloads'
 $bundledNode = Join-Path $work 'payload/node'
@@ -126,7 +193,9 @@ $cache = Join-Path $work 'cache/electron-builder'
 $buildHome = Join-Path $work 'home'
 $logs = Join-Path $work 'logs'
 $tempDirectory = Join-Path $work 'tmp'
-$null = New-Item -ItemType Directory -Force -Path $web, $shell, $downloads, $bundledNode, $cache, $buildHome, $logs, $tempDirectory
+$null = New-Item -ItemType Directory -Path $web
+$null = New-Item -ItemType Directory -Force -Path $shell, $downloads, $bundledNode, $cache, $buildHome, $logs, $tempDirectory
+Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.txt') -Destination $work
 
 foreach ($dir in 'src', 'tests', 'node_modules') { Copy-PackagingTree (Join-Path $repo $dir) (Join-Path $web $dir) }
 # The ordinary Web startup regression checks this exact launcher; it is not part of the desktop payload.
@@ -158,7 +227,7 @@ if ($CandidateVersion) {
     $buildProfile = 'release-candidate'
     $runtimeMode = 'product'
     foreach ($name in $builder, 'release-update.cjs', 'update-artifact.cjs', 'windows-signature.cjs',
-             'installer.nsh', 'installer-guard.cs', 'installer-build.cjs', 'workbench.ico') {
+             'installer.nsh', 'installer-guard.cs', 'installer-build.cjs', 'installer-sidebar.bmp', 'workbench.ico') {
         Copy-Item -LiteralPath (Join-Path $desktop $name) -Destination $shell
     }
     # The public verification key belongs only in the opt-in signing build.
@@ -170,6 +239,8 @@ if ($CandidateVersion) {
     if ($ForSigning) {
         $buildProfile = 'github-awaiting-signature'
         $profileConfig = @{schema=1;kind='github';repository=$stage.repository;manifestPublicKey=$env:WORKBENCH_RELEASE_MANIFEST_PUBLIC_KEY}
+    } else {
+        Copy-Item -LiteralPath (Join-Path $desktop 'installer-notify.nsh') -Destination $shell
     }
     $package | Add-Member -NotePropertyName workbenchRelease -NotePropertyValue $profileConfig
     [IO.File]::WriteAllText((Join-Path $shell 'package.json'), ($package | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
@@ -209,19 +280,38 @@ try {
     $guard = (Join-Path $shell 'build-network-guard.cjs').Replace('\', '/')
     $env:NODE_OPTIONS = '--require="' + $guard + '"'
     $node = Join-Path $bundledNode 'node.exe'
+    $buildNodeVersion = & $buildNode -p 'process.versions.node'
+    if ($LASTEXITCODE -ne 0 -or !$buildNodeVersion) { throw 'Cannot identify build Node.' }
     Confirm-InputHash $node $pins.nodeExeSha256
     if ((& $node -p 'process.versions.node') -ne $pins.nodeVersion -or $LASTEXITCODE -ne 0) {
         throw 'Bundled Node version mismatch.'
     }
 
+    Push-Location $repo
+    try {
+        $env:TEMP = $env:TMP = if ($web -ne $snapshot) { Split-Path $web -Parent } else { $tempDirectory }
+        Invoke-PackagingStep -Name 'desktop-test' -Program $node -Arguments @('--test', 'desktop/*.test.cjs')
+    } finally {
+        $env:TEMP = $env:TMP = $tempDirectory
+        Pop-Location
+    }
     Push-Location $web
     try {
-        Invoke-PackagingStep 'typecheck' $npm @('run', 'typecheck')
-        Invoke-PackagingStep 'lint' $npm @('run', 'lint', '--', '--max-warnings=0')
-        Invoke-PackagingStep 'test' $npm @('run', 'test')
+        Invoke-PackagingStep -Name 'typecheck' -Program $npm -Arguments @('run', 'typecheck')
+        Invoke-PackagingStep -Name 'lint' -Program $npm -Arguments @('run', 'lint', '--', '--max-warnings=0')
+        Invoke-PackagingStep -Name 'test' -Program $npm -Arguments @('run', 'test')
         Copy-Item -LiteralPath (Join-Path $desktop 'middleware.ts') -Destination (Join-Path $web 'src/middleware.ts')
+        $sourceJson = & $node $checker source $work $web
+        if ($LASTEXITCODE -ne 0 -or !$sourceJson) { throw 'Cannot identify staged sources.' }
+        if ($web -ne $snapshot) {
+            # Preserve the source comparisons used by the independent signed R1/R2 fixtures.
+            Copy-PackagingTree (Join-Path $web 'src') (Join-Path $snapshot 'src')
+            foreach ($name in 'next.config.ts', 'package-lock.json', 'postcss.config.mjs', 'tsconfig.json') {
+                Copy-Item -LiteralPath (Join-Path $web $name) -Destination $snapshot
+            }
+        }
         $env:APP_DESKTOP_BUILD = '1'
-        Invoke-PackagingStep 'build' $npm @('run', 'build')
+        Invoke-PackagingStep -Name 'build' -Program $npm -Arguments @('run', 'build')
     } finally { Pop-Location }
 
     $standalone = Join-Path $web '.next/standalone'
@@ -230,7 +320,7 @@ try {
         throw 'Next.js standalone build did not produce server.js.'
     }
     Copy-PackagingTree $standalone $payload
-    Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.txt') -Destination $payload
+    Copy-Item -LiteralPath (Join-Path $work 'THIRD_PARTY_NOTICES.txt') -Destination $payload
     Copy-PackagingTree (Join-Path $web '.next/static') (Join-Path $payload '.next/static')
     if (Test-Path -LiteralPath (Join-Path $web 'public') -PathType Container) {
         Copy-PackagingTree (Join-Path $web 'public') (Join-Path $payload 'public')
@@ -239,13 +329,18 @@ try {
         throw 'Traced production dependencies are missing.'
     }
 
+    if ($CandidateVersion) {
+        Invoke-PackagingStep -Name 'path-scan' -Program $node -Arguments @($checker, 'scan', $payload, $repo, $previousEnvironment['USERPROFILE'])
+    }
     Push-Location $shell
     try {
         $eslint = Join-Path $web 'node_modules/eslint/bin/eslint.js'
-        Invoke-PackagingStep 'shell-lint' $node @($eslint, '--no-config-lookup', '--rule', 'no-unused-vars:error', '--rule', 'no-unreachable:error', '--max-warnings=0', '*.cjs')
+        Invoke-PackagingStep -Name 'shell-lint' -Program $node -Arguments @($eslint, '--no-config-lookup', '--rule', 'no-unused-vars:error', '--rule', 'no-unreachable:error', '--max-warnings=0', '*.cjs')
         if ($ForSigning) { $env:WX_RELEASE_STAGE_KEY_SHA256 = $stage.manifestKeySha256 }
-        Invoke-PackagingStep 'pack' $node @('node_modules/electron-builder/cli.js', '--config', $builder, '--win', 'nsis', '--x64', '--publish', 'never')
+        Invoke-PackagingStep -Name 'pack' -Program $node -Arguments @('node_modules/electron-builder/cli.js', '--config', $builder, '--win', 'nsis', '--x64', '--publish', 'never')
     } finally { Pop-Location }
+    $sourceAfter = & $node $checker source $work $web
+    if ($LASTEXITCODE -ne 0 -or $sourceAfter -cne $sourceJson) { throw 'Staged inputs changed during packaging.' }
 } finally {
     foreach ($key in [Environment]::GetEnvironmentVariables('Process').Keys) {
         if (-not $previousEnvironment.Contains($key)) { [Environment]::SetEnvironmentVariable($key, $null, 'Process') }
@@ -273,6 +368,11 @@ if ($sha -ne (Get-ArtifactSha256 $installer[0].FullName)) {
 }
 Set-Content -LiteralPath (Join-Path $release 'SHA256.txt') -Encoding Ascii -Value ($sha + '  ' + $installer[0].Name)
 $receipt = [ordered]@{
+    runId = $runId
+    source = $sourceJson | ConvertFrom-Json
+    checkout = $identity
+    buildNode = $buildNodeVersion
+    steps = $steps
     version = $package.version
     installer = $installer[0].Name
     sha256 = $sha
@@ -284,11 +384,17 @@ $receipt = [ordered]@{
     releaseUpdateEnabled = [bool]$ForSigning
     signed = $false
 }
+if ($CandidateVersion) {
+    $receipt.asarSha256 = Get-ArtifactSha256 (Join-Path $work 'dist/win-unpacked/resources/app.asar')
+    $receipt.executableSha256 = Get-ArtifactSha256 (Join-Path $work 'dist/win-unpacked/WechatNotionWorkbench.exe')
+}
 if ($ForSigning) {
     $receipt.signingStage = $stage
     Write-Warning 'UNSIGNED signing input only. Do not install, publish or distribute.'
 }
 $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $release 'build.json') -Encoding UTF8
+Write-Information "RUN_ID=$runId" -InformationAction Continue
+Write-Information "WEB_STAGE=$web" -InformationAction Continue
 Write-Information "INSTALLER=$copied" -InformationAction Continue
 Write-Information "STAGING=$work" -InformationAction Continue
 

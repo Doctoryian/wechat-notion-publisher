@@ -11,6 +11,7 @@ import {
   getBuiltinAiPersona,
   isBuiltinPersonaId,
 } from "./ai-personas-builtin";
+import { DEFAULT_CREATOR_PREFERENCES, mergePreferences } from "./creator-preferences";
 import { maskSecret } from "./security";
 import { deleteSecret, getSecret, hasSecret, saveSecret } from "./secret-store";
 import type {
@@ -21,10 +22,14 @@ import type {
   AssetRecord,
   AssetUploadResult,
   CustomThemeRecord,
+  DraftSearch,
+  DraftSelection,
   DraftSourceRef,
   DraftSourceType,
+  DraftSummaryPage,
   DraftWarning,
   EditMode,
+  ImportedDraftLink,
   LocalDraft,
   NotionFieldMapping,
   NotionSourcePublic,
@@ -130,6 +135,27 @@ function initSchema(db: DatabaseSync): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS draft_history (
+      draft_id TEXT NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL,
+      saved_at TEXT NOT NULL,
+      content_json TEXT NOT NULL,
+      PRIMARY KEY (draft_id, revision)
+    );
+    CREATE TABLE IF NOT EXISTS draft_recovery (
+      draft_id TEXT NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+      session_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      base_revision INTEGER NOT NULL,
+      captured_at TEXT NOT NULL,
+      content_json TEXT,
+      PRIMARY KEY (draft_id, session_id)
+    );
+    CREATE TABLE IF NOT EXISTS creator_preferences (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      preferences_json TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS assets (
       id TEXT PRIMARY KEY,
       draft_id TEXT,
@@ -227,6 +253,15 @@ function initSchema(db: DatabaseSync): void {
     .prepare(`PRAGMA table_info(drafts)`)
     .all() as Array<{ name: string }>;
   const draftColNames = new Set(draftCols.map((c) => c.name));
+  for (const [name, definition] of Object.entries({
+    pinned: "INTEGER NOT NULL DEFAULT 0",
+    category: "TEXT NOT NULL DEFAULT ''",
+    tags_json: "TEXT NOT NULL DEFAULT '[]'",
+    trashed_at: "TEXT",
+  })) {
+    if (!draftColNames.has(name)) db.exec(`ALTER TABLE drafts ADD COLUMN ${name} ${definition}`);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS draft_library_order ON drafts(trashed_at, pinned DESC, updated_at DESC)`);
   if (!draftColNames.has("external_links_as_footnotes")) {
     db.exec(
       `ALTER TABLE drafts ADD COLUMN external_links_as_footnotes INTEGER NOT NULL DEFAULT 0`
@@ -283,6 +318,8 @@ export function getDb(): DatabaseSync {
     }
   }
   const db = new DatabaseSync(dbPath);
+  // SQLite's built-in lower() only folds ASCII, unlike the original in-browser search.
+  db.function("draft_fold", { deterministic: true }, (value) => String(value).toLowerCase());
   initSchema(db);
   recoverInterruptedOperations(db);
   cachedDb = db;
@@ -1194,6 +1231,27 @@ export function deleteCustomTheme(id: string): boolean {
 // Local Drafts (with optimistic revision concurrency control - R05)
 // ============================================================
 
+export function getCreatorPreferences() {
+  const row = getDb().prepare("SELECT preferences_json FROM creator_preferences WHERE id = 1").get();
+  return row ? mergePreferences(DEFAULT_CREATOR_PREFERENCES, JSON.parse(String(row.preferences_json)))
+    : DEFAULT_CREATOR_PREFERENCES;
+}
+
+export function saveCreatorPreferences(patch: unknown) {
+  const db = getDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const preferences = mergePreferences(getCreatorPreferences(), patch);
+    db.prepare(`INSERT INTO creator_preferences (id, preferences_json) VALUES (1, ?)
+      ON CONFLICT(id) DO UPDATE SET preferences_json = excluded.preferences_json`).run(JSON.stringify(preferences));
+    db.exec("COMMIT");
+    return preferences;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 function mapDraftRow(r: Record<string, unknown>): LocalDraft {
   return {
     id: String(r.id),
@@ -1229,15 +1287,111 @@ function mapDraftRow(r: Record<string, unknown>): LocalDraft {
 export function listDrafts(): LocalDraft[] {
   const db = getDb();
   const rows = db
-    .prepare(`SELECT * FROM drafts ORDER BY updated_at DESC`)
+    .prepare(`SELECT * FROM drafts WHERE trashed_at IS NULL ORDER BY updated_at DESC`)
     .all() as Array<Record<string, unknown>>;
   return rows.map(mapDraftRow);
+}
+
+export function listDraftSummaries(search: DraftSearch): DraftSummaryPage {
+  const db = getDb();
+  const visibility = search.trash ? "trashed_at IS NOT NULL" : "trashed_at IS NULL";
+  const conditions = [visibility];
+  const params: string[] = [];
+  if (search.source === "notion") conditions.push("source_type IN ('notion_db', 'notion_page')");
+  if (search.source === "local") conditions.push("source_type = 'local'");
+  if (search.category) {
+    conditions.push("category = ?");
+    params.push(search.category);
+  }
+  if (search.tag) {
+    conditions.push("EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ?)");
+    params.push(search.tag);
+  }
+  const query = search.query.trim().toLowerCase();
+  if (query) {
+    conditions.push(`(instr(draft_fold(title), ?) > 0 OR instr(draft_fold(author), ?) > 0
+      OR instr(draft_fold(digest), ?) > 0 OR instr(draft_fold(category), ?) > 0
+      OR EXISTS (SELECT 1 FROM json_each(tags_json) WHERE instr(draft_fold(value), ?) > 0))`);
+    params.push(query, query, query, query, query);
+  }
+  const where = "WHERE " + conditions.join(" AND ");
+  const counts = db.prepare("SELECT count(*) AS n, count(trashed_at) AS trash FROM drafts").get()!;
+  const trashCount = Number(counts.trash);
+  const total = Number(counts.n) - trashCount;
+  const matching = conditions.length === 1
+    ? (search.trash ? trashCount : total)
+    : Number(db.prepare(`SELECT count(*) AS n FROM drafts ${where}`).get(...params)?.n);
+  const { pageSize } = search;
+  const page = Math.min(search.page, Math.max(1, Math.ceil(matching / pageSize)));
+  const order = search.trash ? "trashed_at DESC" : search.recent ? "updated_at DESC" : "pinned DESC, updated_at DESC";
+  const rows = db.prepare(`
+    SELECT id, revision, substr(title, 1, 220) AS title, substr(author, 1, 64) AS author,
+      substr(digest, 1, 180) AS digest, source_type AS sourceType,
+      cover_asset_id AS coverAssetId, updated_at AS updatedAt,
+      pinned, category, tags_json AS tags, trashed_at AS trashedAt,
+      EXISTS (SELECT 1 FROM draft_recovery r WHERE r.draft_id = drafts.id AND r.content_json IS NOT NULL) AS hasRecovery
+    FROM drafts ${where} ORDER BY ${order}, rowid DESC LIMIT ? OFFSET ?
+  `).all(...params, pageSize, (page - 1) * pageSize);
+  const items = rows.map((row) => ({
+    ...row, pinned: Boolean(row.pinned), hasRecovery: Boolean(row.hasRecovery), tags: JSON.parse(String(row.tags)),
+  })) as DraftSummaryPage["items"];
+  const categories = search.recent ? [] : db.prepare(`SELECT DISTINCT category FROM drafts
+    WHERE ${visibility} AND category != '' ORDER BY category LIMIT 100`).all().map((row) => String(row.category));
+  const tags = search.recent ? [] : db.prepare(`SELECT DISTINCT value FROM drafts, json_each(tags_json)
+    WHERE ${visibility} ORDER BY value LIMIT 100`).all().map((row) => String(row.value));
+  return { items, total, matching, trashCount, categories, tags, page, pageSize };
+}
+
+/** Match a whole Notion result page. Prefer the latest local edit for legacy duplicates. */
+export function findNotionImports(sourceId: string, pageIds: string[]): Map<string, ImportedDraftLink> {
+  const links = new Map<string, ImportedDraftLink>();
+  if (!pageIds.length) return links;
+  const rows = getDb().prepare(`
+    SELECT requested.value AS pageId, d.id, substr(d.title, 1, 220) AS title, d.updated_at, d.trashed_at
+    FROM drafts d JOIN json_each(?) requested
+      ON lower(replace(json_extract(d.source_ref_json, '$.pageId'), '-', ''))
+        = lower(replace(requested.value, '-', ''))
+    WHERE d.source_type IN ('notion_page', 'notion_db')
+      AND json_extract(d.source_ref_json, '$.notionSourceId') = ?
+    ORDER BY (d.trashed_at IS NULL) DESC, d.updated_at DESC, d.rowid DESC
+  `).all(JSON.stringify(pageIds), sourceId);
+  for (const row of rows) {
+    const pageId = String(row.pageId);
+    if (!links.has(pageId)) {
+      links.set(pageId, { id: String(row.id), title: String(row.title), updatedAt: String(row.updated_at),
+        ...(row.trashed_at ? { trashed: true } : {}) });
+    }
+  }
+  return links;
+}
+
+export function notionImportConflict(sourceId: string, pageId: string, copyOfDraftId?: string) {
+  const existing = findNotionImports(sourceId, [pageId]).get(pageId);
+  // A stale copy confirmation must not become a new linked import.
+  return existing?.id === copyOfDraftId ? null : { existingDraft: existing ?? null };
+}
+
+/** One SQLite read snapshot; do not materialize an entire article library in memory. */
+export function* iterateArchiveDrafts(selection?: DraftSelection[]) {
+  const select = `SELECT d.id, d.revision, d.title, d.author, d.digest, d.cover_asset_id, d.markdown,
+    d.html_refined, d.active_mode, d.theme_id, d.theme_primary_color, d.theme_font_size,
+    d.external_links_as_footnotes, d.warnings_json, d.category, d.tags_json, d.pinned FROM drafts d`;
+  const rows = selection
+    ? getDb().prepare(`${select} JOIN json_each(?) chosen
+        ON d.id = json_extract(chosen.value,'$.id') AND d.revision = json_extract(chosen.value,'$.revision')
+        WHERE d.trashed_at IS NULL ORDER BY chosen.key`).iterate(JSON.stringify(selection))
+    : getDb().prepare(`${select} WHERE d.trashed_at IS NULL ORDER BY d.updated_at, d.rowid`).iterate();
+  for (const row of rows) {
+    const draft = mapDraftRow(row);
+    yield { content: draftContent(draft), warnings: draft.warnings,
+      category: row.category, tags: JSON.parse(String(row.tags_json)), pinned: Boolean(row.pinned) };
+  }
 }
 
 export function getDraft(id: string): LocalDraft | null {
   const db = getDb();
   const row = db
-    .prepare(`SELECT * FROM drafts WHERE id = ?`)
+    .prepare(`SELECT * FROM drafts WHERE id = ? AND trashed_at IS NULL`)
     .get(id) as Record<string, unknown> | undefined;
   return row ? mapDraftRow(row) : null;
 }
@@ -1291,6 +1445,23 @@ export function createDraft(input: {
   return getDraft(id)!;
 }
 
+/** Snapshots deliberately exclude the source/writeback identity and provider state. */
+export function draftContent(draft: LocalDraft) {
+  const { title, author, digest, coverAssetId, markdown, htmlRefined, activeMode, themeId,
+    themePrimaryColor, themeFontSize, externalLinksAsFootnotes } = draft;
+  return { title, author, digest, coverAssetId, markdown, htmlRefined, activeMode, themeId,
+    themePrimaryColor, themeFontSize, externalLinksAsFootnotes };
+}
+
+export function rememberDraftVersion(draft: LocalDraft): void {
+  const db = getDb();
+  db.prepare(`INSERT OR IGNORE INTO draft_history (draft_id, revision, saved_at, content_json)
+    VALUES (?, ?, ?, ?)`).run(draft.id, draft.revision, draft.updatedAt, JSON.stringify(draftContent(draft)));
+  db.prepare(`DELETE FROM draft_history WHERE draft_id = ? AND revision IN (
+    SELECT revision FROM draft_history WHERE draft_id = ? ORDER BY revision DESC LIMIT -1 OFFSET 30
+  )`).run(draft.id, draft.id);
+}
+
 export type UpdateDraftResult =
   | { ok: true; draft: LocalDraft }
   | { ok: false; conflict: true; latest: LocalDraft }
@@ -1333,6 +1504,7 @@ export function updateDraftWithRevision(
     }
 
     const ts = nowIso();
+    rememberDraftVersion(current);
     const nextTitle = patch.title !== undefined ? patch.title : current.title;
     const nextAuthor = patch.author !== undefined ? patch.author : current.author;
     const nextDigest = patch.digest !== undefined ? patch.digest : current.digest;
@@ -1582,6 +1754,37 @@ export function getPublishOperation(operationId: string): PublishOperationRecord
     .prepare(`SELECT * FROM publish_operations WHERE operation_id = ?`)
     .get(operationId) as Record<string, unknown> | undefined;
   return r ? mapOpRow(r) : null;
+}
+
+// Reconciliation keeps the original unknown status, even when a verified
+// WeChat ID still needs a Notion writeback. Do not expose that ID in summaries.
+export const OPEN_WRITEBACK_SQL = `((status = 'writeback_failed' OR nullif(wechat_draft_id, '') IS NOT NULL)
+  AND writeback_status IN ('pending','failed','ambiguous'))`;
+
+export function publishActivity(page: number, accountId: string, pending: boolean) {
+  const db = getDb();
+  const conditions = ["status <> 'pending_confirm'"];
+  const params: string[] = [];
+  if (accountId) {
+    conditions.push("account_id = ?");
+    params.push(accountId);
+  }
+  if (pending) conditions.push(`(status IN ('writeback_failed','asset_failed','rejected','draft_created')
+    OR (status = 'pending_verification' AND reconciliation_action IS NULL)
+    OR ${OPEN_WRITEBACK_SQL})`);
+  const where = conditions.join(" AND ");
+  const total = Number(db.prepare("SELECT count(*) n FROM publish_operations WHERE " + where).get(...params)?.n);
+  const current = Math.min(page, Math.max(1, Math.ceil(total / 10)));
+  const items = db.prepare(`SELECT operation_id AS operationId, draft_id AS draftId,
+    draft_revision AS revision, status, writeback_status AS writebackStatus,
+    ${OPEN_WRITEBACK_SQL} AS needsWriteback,
+    substr(json_extract(snapshot_json, '$.accountName'), 1, 80) AS accountName,
+    substr(json_extract(snapshot_json, '$.title'), 1, 100) AS title,
+    reconciliation_action AS reconciled, updated_at AS updatedAt,
+    EXISTS (SELECT 1 FROM drafts d WHERE d.id = draft_id AND d.trashed_at IS NULL) AS available
+    FROM publish_operations WHERE ${where} ORDER BY updated_at DESC, rowid DESC LIMIT 10 OFFSET ?`)
+    .all(...params, (current - 1) * 10);
+  return { items, page: current, total };
 }
 
 export function listPublishOperations(draftId?: string): PublishOperationRecord[] {

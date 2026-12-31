@@ -29,6 +29,12 @@ async function generate(
   return res.data.candidate;
 }
 
+const styleIdeas = [
+  ["深度阅读", "留白清晰，标题分级，深绿细线与引语。保留原文、图片和链接，不改写事实。", "克制的纸张与钢笔静物，暖白纸纹、墨绿点缀，不含文字"],
+  ["实用教程", "步骤编号清晰，代码与操作提示分区。保留每个步骤、代码、链接和图片。", "明亮书桌上的工具与笔记本，等距插画，留出裁切空间，不含文字"],
+  ["生活随笔", "采用温暖杂志版式，少量小标题与引语，避免过多装饰，保留全部原文和图片。", "午后的窗边和一杯茶，暖色水彩，柔和留白，不含文字"],
+];
+
 export function AiLayoutComposer({ draft, dirty, providers, onApply, onNavigateSettings }: {
   draft: LocalDraft;
   dirty: boolean;
@@ -132,6 +138,17 @@ export function AiLayoutComposer({ draft, dirty, providers, onApply, onNavigateS
             {layoutModels.map((p) => <option key={p.id} value={p.id}>{p.name} · {p.modelId}{p.taskRoles.length === 0 ? "（旧配置）" : ""}</option>)}
           </select>
         </StudioField>
+        <fieldset className="creator-inline" aria-label="填入风格建议">
+          {styleIdeas.map(([name, prompt, imageIdea]) => <button key={name} type="button"
+            className="studio-button studio-button-small"
+            onClick={() => {
+              const customized = (layoutPrompt || imagePrompt) && !styleIdeas.some(([, style, image]) => style === layoutPrompt && image === imagePrompt);
+              if (customized && !window.confirm("要用这套风格替换你已填写的排版与题图描述吗？")) return;
+              setLayoutPrompt(prompt);
+              setImagePrompt(imageIdea);
+            }}>{name}</button>)}
+        </fieldset>
+        <p className="studio-muted text-xs">点选只填入建议，不调用模型。可在生成前修改。</p>
         <StudioField label="排版风格">
           <textarea className="studio-control" rows={2} value={layoutPrompt}
             onChange={(e) => setLayoutPrompt(e.target.value)} placeholder="例如：杂志风，保留原文，把重点做成浅色卡片" />
@@ -148,8 +165,9 @@ export function AiLayoutComposer({ draft, dirty, providers, onApply, onNavigateS
             onChange={(e) => setImagePrompt(e.target.value)} placeholder="例如：书桌与绿植，扁平插画，不含文字" />
         </StudioField>}
       </fieldset>
-      {!layoutModels.length && <Link className="studio-button" href="/settings" onNavigate={onNavigateSettings}>先配置可用的 HTML 排版模型</Link>}
+      {!layoutModels.length && <Link className="studio-button" href="/settings#ai" onNavigate={onNavigateSettings}>先配置可用的 HTML 排版模型</Link>}
       {dirty && <p className="studio-muted text-xs">请先保存当前修改。</p>}
+      <p className="studio-muted text-xs" role="status">{layoutModel ? imageModel ? "预计 2 次模型请求：排版和配图，分别计费。" : "预计 1 次排版请求，不生成图片。" : "需要先选择排版模型。"}</p>
       {running ? (
         <button type="button" className="studio-button" onClick={() => abortRef.current?.abort()}>取消本次生成</button>
       ) : (

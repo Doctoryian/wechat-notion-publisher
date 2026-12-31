@@ -144,6 +144,21 @@ function createDesktopUpdater({
     }, delay);
   }
 
+  function requireVersion(expected, actual) {
+    if (!updater || disposed || checking || installing || status === "installing" ||
+        !expected || expected !== actual) {
+      throw new Error("版本状态已变化，请重新检查。");
+    }
+  }
+
+  function changeSkip(expected, restore) {
+    requireVersion(expected, restore ? getSkippedVersion() : candidate?.version);
+    if (!saveSkippedVersion) throw new Error("当前版本不支持保存提醒偏好。");
+    saveSkippedVersion(restore ? null : expected);
+    if (snoozedVersion === expected) snoozedVersion = undefined;
+    onChange();
+  }
+
   return {
     snapshot: () => ({
       updateStatus: status,
@@ -155,19 +170,14 @@ function createDesktopUpdater({
     }),
     check,
     configureSchedule: () => arm(startDelay),
-    later() {
-      snoozedVersion = candidate?.version;
-      if (!disposed) onChange();
-    },
-    skip(expectedVersion) {
-      if (!updater || !saveSkippedVersion || disposed || checking || installing || status === "installing" ||
-          (expectedVersion !== null && (!candidate || candidate.version !== expectedVersion))) {
-        throw new Error("版本状态已变化，请重新检查。");
-      }
-      saveSkippedVersion(expectedVersion);
-      snoozedVersion = undefined;
+    later(expectedVersion) {
+      requireVersion(expectedVersion, candidate?.version);
+      if (expectedVersion === getSkippedVersion()) throw new Error("此版本已跳过。");
+      snoozedVersion = expectedVersion;
       onChange();
     },
+    skip: (version) => changeSkip(version, false),
+    restore: (version) => changeSkip(version, true),
     async install(expectedVersion) {
       if (updater?.canInstall !== true) throw new Error("此版本仅支持手动下载安装。");
       if (!updater || disposed || !candidate || candidate.version !== expectedVersion) {

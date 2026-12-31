@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bold,
   Code,
@@ -205,6 +205,7 @@ export function SlashCommandPopover({
   onClose: () => void;
 }) {
   const [activeIndex, setActiveIndex] = useState(0);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   const items = useMemo(() => {
     const q = state.query.trim().toLowerCase();
@@ -220,32 +221,41 @@ export function SlashCommandPopover({
   const safeIndex = items.length ? Math.min(activeIndex, items.length - 1) : 0;
 
   useEffect(() => {
-    setActiveIndex(0);
-  }, [state.query]);
+    const menu = menuRef.current;
+    const option = menu?.querySelectorAll<HTMLElement>('[role="option"]')[safeIndex];
+    if (!menu || !option) return;
+    const top = option.offsetTop;
+    const bottom = top + option.offsetHeight;
+    if (top < menu.scrollTop) menu.scrollTop = top;
+    else if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+  }, [safeIndex]);
 
   useEffect(() => {
+    const editor = menuRef.current?.parentElement?.querySelector<HTMLElement>('.cm-content[data-mode="markdown"]');
+    if (!editor) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || e.ctrlKey || e.metaKey ||
+          e.altKey || document.querySelector("dialog[open]")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         onClose();
         return;
       }
-      if (!items.length) return;
-      if (e.key === "ArrowDown") {
+      if (!items.length || e.shiftKey) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
-        setActiveIndex((prev) => (prev + 1) % items.length);
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setActiveIndex((prev) => (prev - 1 + items.length) % items.length);
-      } else if (e.key === "Enter" && !e.shiftKey) {
+        e.stopPropagation();
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        setActiveIndex((prev) => (prev + delta + items.length) % items.length);
+      } else if (e.key === "Enter") {
         e.preventDefault();
         e.stopPropagation();
         onSelect(items[safeIndex]);
       }
     };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    editor.addEventListener("keydown", onKeyDown, true);
+    return () => editor.removeEventListener("keydown", onKeyDown, true);
   }, [items, safeIndex, onSelect, onClose]);
 
   const clampedLeft =
@@ -259,6 +269,7 @@ export function SlashCommandPopover({
 
   return (
     <div
+      ref={menuRef}
       className="slash-popover"
       role="listbox"
       aria-label="斜杠快捷命令"
@@ -277,11 +288,12 @@ export function SlashCommandPopover({
               key={item.id}
               type="button"
               role="option"
+              tabIndex={-1}
               aria-selected={active}
               data-testid={`slash-item-${item.id}`}
               className={`slash-popover-item ${active ? "is-active" : ""}`}
               onMouseDown={(e) => e.preventDefault()}
-              onMouseEnter={() => setActiveIndex(idx)}
+              onMouseMove={() => setActiveIndex(idx)}
               onClick={() => onSelect(item)}
             >
               <span className="slash-popover-icon">

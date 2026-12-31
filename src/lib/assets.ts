@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getAssetsDir } from "./env-isolation";
-import { getAsset, insertAsset, newId } from "./db";
+import { getAsset, getDb, insertAsset, newId } from "./db";
 import {
   detectImageMimeFromMagicBytes,
   resolveSafeAssetPath,
@@ -37,20 +37,60 @@ export function saveImageBufferAsAsset(params: {
   const id = newId("asset");
   const relPath = `${id}${ext}`;
   const fullPath = path.join(getAssetsDir(), relPath);
-  fs.writeFileSync(fullPath, params.buffer);
+  const fd = fs.openSync(fullPath, "wx");
+  try {
+    try {
+      fs.writeFileSync(fd, params.buffer);
+    } finally {
+      fs.closeSync(fd);
+    }
 
-  const sha256 = crypto.createHash("sha256").update(params.buffer).digest("hex");
-  return insertAsset({
-    id,
-    draftId: params.draftId ?? null,
-    relPath,
-    mimeType,
-    byteSize: params.buffer.length,
-    sha256,
-    sourceType: params.sourceType,
-    sourceRef: params.sourceRef ?? "",
-    available: true,
-  });
+    const sha256 = crypto.createHash("sha256").update(params.buffer).digest("hex");
+    return insertAsset({
+      id,
+      draftId: params.draftId ?? null,
+      relPath,
+      mimeType,
+      byteSize: params.buffer.length,
+      sha256,
+      sourceType: params.sourceType,
+      sourceRef: params.sourceRef ?? "",
+      available: true,
+    });
+  } catch (error) {
+    fs.rmSync(fullPath, { force: true });
+    throw error;
+  }
+}
+
+/** Only files created by this synchronous transaction can be rolled back. */
+export function withAssetTransaction<T>(
+  run: (save: typeof saveImageBufferAsAsset) => T
+): T {
+  const db = getDb();
+  const created: string[] = [];
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = run((params) => {
+      const asset = saveImageBufferAsAsset(params);
+      created.push(resolveSafeAssetPath(asset.relPath));
+      return asset;
+    });
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    const failures: unknown[] = [error];
+    for (const file of created) {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch (cleanupError) {
+        failures.push(cleanupError);
+      }
+    }
+    if (failures.length > 1) throw new AggregateError(failures, "写入失败，部分新建素材未能清理。");
+    throw error;
+  }
 }
 
 export async function downloadAndSaveRemoteAsset(params: {

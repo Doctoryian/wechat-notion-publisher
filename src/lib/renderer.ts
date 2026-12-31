@@ -282,6 +282,60 @@ export interface RichTextCopyResult {
   notice: string;
 }
 
+// Defer structural breaks until the next text. Nested wrappers share a break,
+// whereas consecutive <br> elements and whitespace inside code are intentional.
+function plainTextForCopy($: cheerio.CheerioAPI): string {
+  const roots = $.root().contents().toArray();
+  const parts: string[] = [];
+  let blockBreaks = 0;
+  let hardBreaks = 0;
+  let trailing = "";
+
+  function write(value: string, literal: boolean) {
+    const breaks = Math.max(blockBreaks, hardBreaks);
+    // Only trim collapsible HTML whitespace. Preserve non-breaking and full-width indents.
+    if (!literal && (breaks || !parts.length)) value = value.replace(/^[ \t\r\n\f]+/, "");
+    let end = value.length;
+    if (!literal) {
+      while (end && /[ \t\r\n\f]/.test(value[end - 1])) end--;
+    }
+    if (end) {
+      if (parts.length && (breaks || trailing)) parts.push(breaks ? "\n".repeat(breaks) : trailing);
+      parts.push(value.slice(0, end));
+      blockBreaks = hardBreaks = 0;
+      trailing = "";
+    }
+    trailing += value.slice(end);
+  }
+
+  function visit(node: (typeof roots)[number], literal: boolean) {
+    if (node.type === "text") return write(node.data, literal);
+    if (node.type !== "tag") return;
+    const tag = node.name;
+    if (tag === "br") {
+      hardBreaks++;
+      return;
+    }
+
+    const parent = node.parent?.type === "tag" ? node.parent.name : "";
+    const style = node.attribs.style ?? "";
+    const preserve = literal || tag === "code" || /(?:^|;)white-space:(?:pre|break-spaces)/i.test(style);
+    const inItem = parent === "li" || parent === "td" || parent === "th";
+    const block = /^(?:p|h[1-6]|section|blockquote|figure|figcaption|hr|ol|ul|table)$/.test(tag) ||
+      /(?:^|;)display:block\b/i.test(style);
+    const gap = tag === "li" || tag === "tr" || (inItem && block) ? 1 : block ? 2 : 0;
+
+    // A paragraph wrapping a whole item/cell must not override its row or column separator.
+    if (!inItem || node.prev) blockBreaks = Math.max(blockBreaks, gap);
+    if ((tag === "td" || tag === "th") && node.prev?.type === "tag") write("\t", true);
+    for (const child of node.children) visit(child, preserve);
+    if (!inItem || node.next) blockBreaks = Math.max(blockBreaks, gap);
+  }
+
+  for (const node of roots) visit(node, false);
+  return parts.join("");
+}
+
 /**
  * R06: Copy Rich Text (manual image replacement fallback).
  * - Strips ALL local, temporary, and external <img> references, replacing them with
@@ -301,12 +355,12 @@ export function buildManualCopyRichText(params: {
     const alt = ($(el).attr("alt") ?? "").trim();
     const label = alt ? `（${alt}）` : "";
     $(el).replaceWith(
-      `<p style="margin:12px 0;padding:10px 12px;border:1px dashed #d97706;background-color:#fffbeb;color:#92400e;border-radius:6px;font-size:13px;line-height:1.6em;">【请在此处手动补图 #${imgIndex}${label}】</p>`
+      `<span style="display:block;margin:12px 0;padding:10px 12px;border:1px dashed #d97706;background-color:#fffbeb;color:#92400e;border-radius:6px;font-size:13px;line-height:1.6em;">【请在此处手动补图 #${imgIndex}${label}】</span>`
     );
   });
 
   const resultHtml = compactWechatHtmlWhitespace($.html());
-  const plainText = $.text().trim();
+  const plainText = plainTextForCopy($);
 
   const notices: string[] = [];
   if (imgIndex > 0) {

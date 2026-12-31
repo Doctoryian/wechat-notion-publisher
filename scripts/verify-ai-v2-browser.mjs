@@ -297,7 +297,7 @@ function startMockAiServer() {
     auditCalls: 0,
     lastSystemPrompt: "",
   };
-
+  const resumeLongReply = Promise.withResolvers();
   const server = http.createServer((req, res) => {
     const url = req.url || "";
     const chunks = [];
@@ -318,12 +318,16 @@ function startMockAiServer() {
         });
 
         const isSelection = systemPrompt.includes("只输出替换选中片段") || userPrompt.includes("【需要改写的选中片段】");
+        const longReply = userPrompt === "请展开讨论";
         const tokens = isSelection
           ? ["这里已按实测", "改写为自然克制", "的公众号表达。"]
-          : ["共创建议：", "可以在第二段补充一组", "具体实测数据作为论据。"];
+          : longReply
+            ? ["分段检验阅读位置。\n".repeat(32), "继续输出。\n".repeat(6), "本轮讨论结束。"]
+            : ["共创建议：", "可以在第二段补充一组", "具体实测数据作为论据。"];
 
         for (const token of tokens) {
           res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: token } }] })}\r\n\r\n`);
+          if (longReply && token === tokens[0]) await resumeLongReply.promise;
           await sleep(45);
         }
         res.write("data: [DONE]\r\n\r\n");
@@ -371,6 +375,7 @@ function startMockAiServer() {
         server,
         origin: `http://127.0.0.1:${addr.port}`,
         stats,
+        resumeLongReply: resumeLongReply.resolve,
       });
     });
   });
@@ -674,20 +679,52 @@ async function main() {
     // =========================================================================
     // 4. Multi-turn Streaming Chat -> Reload Persist -> Insert at Caret -> Clear
     // =========================================================================
-    await cdp.evalJs(`document.querySelector('[data-testid="ai-tab-chat"]')?.click()`);
-    await cdp.waitFor(`Boolean(document.querySelector('[data-testid="ai-chat-input"]'))`, 6000, "chat tab visible");
-
-    await cdp.evalJs(`(() => {
-      const el = document.querySelector('[data-testid="ai-chat-input"]');
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, '帮我补充一句实测论据');
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      document.querySelector('[data-testid="ai-chat-send-btn"]').click();
+    const chatNode = (id) => `document.querySelector('[data-testid="ai-${id}"]')`;
+    const question = chatNode("chat-input");
+    const list = chatNode("chat-messages");
+    const send = chatNode("chat-send-btn");
+    const attach = chatNode("chat-include-draft");
+    const typeQuestion = (value) => cdp.evalJs(`(() => {
+      const el = ${question};
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(el, ${JSON.stringify(value)});
+      el.dispatchEvent(new Event("input", { bubbles:true }));
     })()`);
+    const streamCount = mock.stats.streamCalls;
+    await cdp.evalJs(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, init) => {
+        if (String(url).includes("/api/ai/chat?") && (!init?.method || init.method === "GET")) {
+          window.fetch = original;
+          return Promise.resolve(Response.json({error:"本机历史暂不可用"},{status:503}));
+        }
+        return original(url,init);
+      };
+      ${chatNode("tab-chat")}.click();
+    })()`);
+    await cdp.waitFor(`Boolean(${chatNode("retry-history")})`, 6000, "history unavailable with retry");
+    await typeQuestion("帮我补充一句实测论据");
+    assert.equal(await cdp.evalJs(send + ".disabled"), true);
+    await cdp.evalJs(chatNode("retry-history") + ".click()");
+    await cdp.waitFor(send + "?.disabled===false", 6000, "retry recovered");
+    assert.equal(await cdp.evalJs(question + ".value"), "帮我补充一句实测论据");
+    assert.equal(await cdp.evalJs(attach + ".checked"), false);
+    assert.equal(await cdp.evalJs(question + ".dispatchEvent(new KeyboardEvent('keydown'," +
+      "{key:'Enter',ctrlKey:true,isComposing:true,bubbles:true,cancelable:true}))"), true);
+    await typeQuestion("字".repeat(4001));
+    await cdp.waitFor(send + "?.disabled && document.getElementById('ai-chat-limit')", 5000, "oversized input stays local");
+    assert.equal(await cdp.evalJs(question + ".value.length"), 4001);
+    assert.equal(mock.stats.streamCalls, streamCount);
+    await typeQuestion("帮我补充一句实测论据");
+    await cdp.waitFor(send + "?.disabled===false");
+    await cdp.evalJs(send + ".click()");
     await cdp.waitFor(
       `document.querySelector('[data-testid="ai-chat-messages"]')?.innerText.includes('具体实测数据作为论据') && !document.querySelector('[data-testid="ai-chat-streaming"]')`,
       12000,
       "chat reply completed"
     );
+    assert.equal(mock.stats.streamCalls, streamCount + 1);
+    assert.doesNotMatch(mock.stats.lastSystemPrompt, /当前草稿上下文|第一段保持原样|AI 写作助理 2.0 实测稿件/);
+    pass("对话读取失败可重试，重试保留问题，输入法与超长消息不误发，默认不附原稿");
     await cdp.screenshot(path.join(opts.outDir, "aiv2-1440x900-chat.png"));
 
     // Reload and verify chat history persisted
@@ -711,14 +748,45 @@ async function main() {
       "chat reply inserted into markdown"
     );
 
-    // Clear chat history
-    await cdp.evalJs(`document.querySelector('[data-testid="ai-chat-clear-btn"]')?.click()`);
+    // A long reply must follow the bottom until the person scrolls up, not pull them back down.
+    try {
+      await typeQuestion("请展开讨论");
+      await cdp.evalJs(attach + ".click()");
+      await cdp.waitFor(attach + ".checked && " + send + "?.disabled===false");
+      await cdp.evalJs(send + ".click()");
+      await cdp.waitFor(list + "?.scrollTop>50 && " + chatNode("chat-streaming"), 8000, "follow long output");
+      assert.match(mock.stats.lastSystemPrompt, /第一段保持原样/);
+      await cdp.evalJs("(()=>{const box=" + list + ";box.scrollTop=0;box.dispatchEvent(new Event('scroll'));})()");
+    } finally {
+      mock.resumeLongReply();
+    }
+    await cdp.waitFor(list + "?.innerText.includes('本轮讨论结束。') && !" + chatNode("chat-streaming"), 8000, "long reply saved");
+    assert.equal(await cdp.evalJs(list + ".scrollTop"), 0);
+    assert.equal(await cdp.evalJs(attach + ".checked"), false);
+    assert.equal(mock.stats.streamCalls, streamCount + 2);
+    pass("附带原稿仅本次有效；向上阅读时流式回复不抢滚动位置");
+
+    const historyCount = async () => {
+      const response = await fetch(baseUrl + "/api/ai/chat?draftId=" + encodeURIComponent(draft.id));
+      assert.equal(response.status, 200);
+      return (await response.json()).messages.length;
+    };
+    await cdp.evalJs(chatNode("chat-clear-btn") + ".click()");
+    await cdp.waitFor("!!" + chatNode("clear-cancel"));
+    assert.equal(await historyCount(), 4);
+    await cdp.evalJs(chatNode("clear-cancel") + ".click()");
+    await cdp.waitFor("!" + chatNode("clear-confirm"));
+    assert.equal(await historyCount(), 4);
+    await cdp.evalJs(chatNode("chat-clear-btn") + ".click()");
+    await cdp.waitFor("!!" + chatNode("clear-confirm"));
+    await cdp.evalJs(chatNode("clear-confirm") + ".click()");
     await cdp.waitFor(
       `!document.querySelector('[data-testid="ai-chat-insert-btn"]')`,
       8000,
       "chat history cleared"
     );
-    pass("多轮流式对话、刷新持久、一键插入与清空", "流式回复持久化可追溯，插入光标处生效，清空彻底");
+    assert.equal(await historyCount(), 0);
+    pass("多轮流式对话、刷新持久、一键插入与清空", "插入光标处生效，取消清空保留 4 条，确认后本稿历史 0 条");
 
     // =========================================================================
     // 5. Two-stage Pre-publish Compliance & AI-Cliche Audit
@@ -787,6 +855,7 @@ async function main() {
       `\nAI_V2_BROWSER_VERIFY_PASS: checks=${report.length} streamCalls=${mock.stats.streamCalls} auditCalls=${mock.stats.auditCalls} externalRequests=${externalRequests.length} outDir=${opts.outDir}`
     );
   } finally {
+    mock.resumeLongReply();
     if (cdp) cdp.close();
     if (chromeChild && chromeChild.exitCode === null) chromeChild.kill();
     if (nextChild && nextChild.exitCode === null) nextChild.kill();

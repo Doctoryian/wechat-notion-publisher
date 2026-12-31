@@ -25,6 +25,7 @@ export async function DELETE(req: NextRequest) {
     if (!draftId) {
       return NextResponse.json({ error: "缺少 draftId 参数。" }, { status: 400 });
     }
+    if (!getDraft(draftId)) return NextResponse.json({ error: "草稿不存在。" }, { status: 404 });
     const deleted = clearAiChatMessages(draftId);
     return NextResponse.json({ ok: true, deleted });
   } catch (e) {

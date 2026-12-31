@@ -450,7 +450,8 @@ describe("R03: 持久化、防并发重复与重启恢复", () => {
     // Simulate process restart -> DB recovery transitions 'sending' -> 'pending_verification'
     closeDbForTest();
     getDb();
-    const recovered = getPublishOperation(prepCrash.operation.operationId)!;
+    const recovered = getPublishOperation(prepCrash.operation.operationId);
+    assert.ok(recovered);
     assert.equal(recovered.status, "pending_verification");
     // Blocks creating new op while pending_verification exists
     await assert.rejects(
@@ -502,7 +503,8 @@ describe("R03: 持久化、防并发重复与重启恢复", () => {
 
     assert.equal(draftAddCount, 1, "Concurrent double-submit must call draft/add at most once");
     assert.equal(rA.duplicate !== rB.duplicate, true);
-    const opAfterWbFail = getPublishOperation(prep2.operation.operationId)!;
+    const opAfterWbFail = getPublishOperation(prep2.operation.operationId);
+    assert.ok(opAfterWbFail);
     assert.equal(opAfterWbFail.wechatDraftId, "draft_committed_100");
     assert.equal(opAfterWbFail.status, "writeback_failed");
     assert.equal(opAfterWbFail.writebackStatus, "failed");
@@ -543,13 +545,55 @@ describe("R05: 修订号乐观并发冲突", () => {
     }
 
     // DB remains at Tab A's v2
-    const persisted = getDraft(draft.id)!;
+    const persisted = getDraft(draft.id);
+    assert.ok(persisted);
     assert.equal(persisted.revision, 2);
     assert.equal(persisted.title, "标签页A的新标题");
   });
 });
 
 describe("R06: 富文本复制（手工补图，零网络副作用）", () => {
+  it("备用纯文字将 Markdown 标题和相邻段落分开，不把行末空格当分隔符", () => {
+    const { html } = renderMarkdownToWechatHtml({
+      markdown: "## 过渡段\r\n\r\n从青山写到河流。  \r\n\r\n测试结束。",
+      themeId: "wechat-green",
+    });
+    const copy = buildManualCopyRichText({ sanitizedHtml: html, hasCover: false });
+    assert.equal(copy.plainText, "过渡段\n\n从青山写到河流。\n\n测试结束。");
+    assert.equal(copy.html, html);
+  });
+
+  it("精修 HTML 按块分段，保留显式换行、行内空格与实体，不叠加容器空行", () => {
+    const html = "<section><h3>河岸</h3><p>清<strong>晨</strong> <em>A &amp; B</em>，" +
+      '<a href="https://example.com/">沿河走</a><br>遇见桥。<br><br>停一停。</p></section>' +
+      "<hr><blockquote><p>引文一</p><p>引文二</p></blockquote><section>尾声</section>";
+    const copy = buildManualCopyRichText({ sanitizedHtml: html, hasCover: false });
+    assert.equal(copy.plainText, "河岸\n\n清晨 A & B，沿河走\n遇见桥。\n\n停一停。\n\n引文一\n\n引文二\n\n尾声");
+    assert.equal(copy.html, html);
+  });
+
+  it("保留中文全角缩进和不换行空格，空白段不重复叠加行距", () => {
+    const html = "<p>序</p><p><br></p><p>\u3000\u3000正文</p><p>&nbsp;&nbsp;题记</p>" +
+      '<section>上<span style="display:block">中</span>下</section>';
+    const copy = buildManualCopyRichText({ sanitizedHtml: html, hasCover: false });
+    assert.equal(copy.plainText, "序\n\n\u3000\u3000正文\n\n\u00a0\u00a0题记\n\n上\n\n中\n\n下");
+  });
+
+  it("列表各项及表格各行单独换行，空单元格不导致后续列左移", () => {
+    const html = "<p>计划</p><ol><li>出发<ul><li>向北</li></ul></li><li><p>返程</p></li></ol>" +
+      "<table><thead><tr><th>地点</th><th>时间</th><th>天气</th></tr></thead>" +
+      "<tbody><tr><td><p>桥</p></td><td></td><td>晴</td></tr><tr><td>山</td><td><p>晚</p></td><td>雨</td></tr></tbody></table><p>结束</p>";
+    const copy = buildManualCopyRichText({ sanitizedHtml: html, hasCover: false });
+    assert.equal(copy.plainText, "计划\n\n出发\n向北\n返程\n\n地点\t时间\t天气\n桥\t\t晴\n山\t晚\t雨\n\n结束");
+  });
+
+  it("不把代码当普通段落压缩，保留缩进、连续空行及字面标签", () => {
+    const html = "<pre>  首行\n    次行</pre><p>行内 <code>x  y</code> 示例</p>" +
+      "<section><code>  <span>const</span> x = 1;\n\n\n    &lt;br&gt;</code></section>";
+    const copy = buildManualCopyRichText({ sanitizedHtml: html, hasCover: false });
+    assert.equal(copy.plainText, "  首行\n    次行\n\n行内 x  y 示例\n\n  const x = 1;\n\n\n    <br>");
+  });
+
   it("含本地、临时签名、外链图片和封面时替换为补图提示，不含图片引用且零下载/写入", () => {
     const rendered = renderMarkdownToWechatHtml({
       markdown: [
@@ -573,6 +617,19 @@ describe("R06: 富文本复制（手工补图，零网络副作用）", () => {
     assert.equal(copy.html.includes("X-Amz-Signature"), false);
     assert.equal(copy.html.includes("【请在此处手动补图 #1（本地图）】"), true);
     assert.equal(copy.html.includes("【请在此处手动补图 #3（外链图）】"), true);
+    assert.equal(copy.plainText, [
+      "标题", "【请在此处手动补图 #1（本地图）】", "【请在此处手动补图 #2（临时图）】", "【请在此处手动补图 #3（外链图）】",
+    ].join("\n\n"));
+  });
+
+  it("段落内图片使用合法的块级 span 补图提示，不生成嵌套段落", () => {
+    const copy = buildManualCopyRichText({
+      sanitizedHtml: '<p>图片前<img src="asset://inline" alt="行内图">图片后</p>',
+      hasCover: false,
+    });
+    assert.equal(copy.html.includes("<p><p"), false);
+    assert.match(copy.html, /<span[^>]*display:block[^>]*>【请在此处手动补图 #1（行内图）】<\/span>/);
+    assert.equal(copy.plainText, "图片前\n\n【请在此处手动补图 #1（行内图）】\n\n图片后");
   });
 });
 

@@ -10,6 +10,7 @@ import {
   ClipboardCopy,
   Code2,
   Crop,
+  FileDown,
   FileSliders,
   FileText,
   FolderOpen,
@@ -19,6 +20,7 @@ import {
   Maximize2,
   Palette,
   Save,
+  ScanText,
   Send,
   Smartphone,
   Sparkles,
@@ -27,6 +29,13 @@ import {
   X,
 } from "lucide-react";
 import { EditorToolDrawer, type EditorToolTab, type PendingQuickRewrite } from "./editor-tool-drawer";
+import { ArchiveDialog } from "./draft-safety-dialog";
+import { EditorUtilities, WritingStats } from "./editor-utilities";
+import { useEditRecovery } from "./use-edit-recovery";
+import { useDailyBackup } from "./use-draft-library";
+import { getAiTaskAvailability } from "@/lib/ai-presets";
+import { preferredAccount, remember } from "@/lib/draft-library";
+import type { CreatorPreferences } from "@/lib/creator-preferences";
 import { HtmlSourceTools } from "./html-source-tools";
 import {
   MarkdownEditorSurface,
@@ -55,6 +64,7 @@ import { APP_PRIOR_PAGE_SESSION_KEY, StudioShellHeader } from "./studio-shell";
 import { EmptyState, Segmented, StudioDialog } from "../workbench-ui";
 import { apiJson } from "@/lib/client-api";
 import { isMarkdownAiTask } from "@/lib/ai-presets";
+import type { RichTextCopyResult } from "@/lib/renderer";
 import {
   inspectLocalImageFile,
   isAcceptedLocalImageFile,
@@ -102,16 +112,26 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
   const [accounts, setAccounts] = useState<WechatAccountPublic[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState("");
   const [aiProviders, setAiProviders] = useState<AiProviderPublic[]>([]);
+  const [canManagePersonas, setCanManagePersonas] = useState(false);
   const [themes, setThemes] = useState<ThemeSummaryView[]>([]);
 
   const [loadState, setLoadState] = useState<"loading" | "ready" | "not_found" | "error">("loading");
   const [loadErrorMsg, setLoadErrorMsg] = useState("");
   const [activeDraft, setActiveDraft] = useState<LocalDraft | null>(null);
   const [creatingCopy, setCreatingCopy] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
+  const [backupEnabled, setBackupEnabled] = useState(false);
+  const backupError = useDailyBackup(backupEnabled && Boolean(activeDraft && activeDraft.revision > 1));
+  const { capture, retire, refresh: refreshRecovery, session, pending, warning } = useEditRecovery(draftId);
 
   // Desktop drawer & narrow viewport pane state
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<EditorToolTab>("ai");
+  const [drawerTab, setDrawerTab] = useState<EditorToolTab>("proof");
+  const hasAi = aiProviders.some((provider) => provider.hasApiKey);
+  const canRewrite = aiProviders.some((provider) =>
+    provider.hasApiKey && getAiTaskAvailability(provider, "selection_rewrite") !== "incompatible"
+  );
+  const writingTool = hasAi ? "ai" : "proof";
   const [narrowPane, setNarrowPane] = useState<"editor" | "preview" | "tools">("editor");
 
   // Trigger refs for Escape focus restoration
@@ -119,6 +139,8 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     meta: null,
     theme: null,
     check: null,
+    proof: null,
+    snippets: null,
     ai: null,
   });
   const lastDrawerTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -139,7 +161,15 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
 
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [exportTarget, setExportTarget] = useState<Pick<LocalDraft, "id" | "revision" | "title"> | null>(null);
+  const copyButtonRef = useRef<HTMLButtonElement>(null);
+  const copyTextRef = useRef<HTMLTextAreaElement>(null);
+  const copyingRef = useRef(false);
+  const [copying, setCopying] = useState(false);
+  const [manualCopy, setManualCopy] = useState<Pick<RichTextCopyResult,
+    "plainText" | "missingImageCount" | "hasCoverReminder"> | null>(null);
   const [conflictLatest, setConflictLatest] = useState<LocalDraft | null>(null);
+  const [sourceUnavailable, setSourceUnavailable] = useState(false);
   const [pendingNavHref, setPendingNavHref] = useState<string | null>(null);
   const [pendingBackNav, setPendingBackNav] = useState(false);
   const [statusBanner, setStatusBanner] = useState<{
@@ -258,18 +288,30 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     };
   }, []);
 
+  useEffect(() => {
+    const draft = activeDraftRef.current;
+    if (loadState !== "ready" || draft?.id !== draftId || draft.revision !== 1 ||
+        draft.sourceType !== "local" || draft.title || draft.markdown || draft.htmlRefined ||
+        window.location.hash || document.activeElement !== document.body) return;
+    titleTextareaRef.current?.focus({ preventScroll: true });
+  }, [draftId, loadState]);
+
   // Auto-grow title textarea so long 64-char titles display fully without clipping or scrollbars
   useEffect(() => {
     const el = titleTextareaRef.current;
-    if (!el) return;
+    if (!el || activeDraft?.title === undefined) return;
+    let width = -1;
     const resize = () => {
+      if (!el.clientWidth || el.clientWidth === width) return;
+      width = el.clientWidth;
       el.style.height = "auto";
       el.style.height = `${el.scrollHeight}px`;
     };
     resize();
-    window.addEventListener("resize", resize);
-    return () => window.removeEventListener("resize", resize);
-  }, [activeDraft?.title, drawerOpen, narrowPane]);
+    const observer = new ResizeObserver(resize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [activeDraft?.title]);
 
   const ensureHistoryGuard = useCallback(() => {
     if (typeof window === "undefined" || guardPushedRef.current) return;
@@ -311,17 +353,21 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     setActiveDraft(draft);
     setDirty(false);
     setConflictLatest(null);
+    setSourceUnavailable(false);
     setPendingNavHref(null);
     setPendingBackNav(false);
     setHtmlSwitchPrompt(false);
     setSlashState(null);
     setMarkdownSelection(null);
     setPendingQuickRewrite(null);
+    setExportTarget(null);
+    setManualCopy(null);
     setPendingLateImage(null);
   }, []);
 
   const openToolDrawer = useCallback(
     (tab: EditorToolTab, triggerEl?: HTMLButtonElement | null) => {
+      setFocusMode(false);
       if (triggerEl) {
         lastDrawerTriggerRef.current = triggerEl;
       } else if (triggerRefs.current[tab]) {
@@ -329,6 +375,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
       }
       if (drawerOpen && drawerTab === tab && window.innerWidth >= 960) {
         setDrawerOpen(false);
+        setNarrowPane("editor");
         return;
       }
       setDrawerTab(tab);
@@ -342,14 +389,14 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
 
   const closeToolDrawer = useCallback(() => {
     setDrawerOpen(false);
-    if (typeof window !== "undefined" && window.innerWidth < 960) {
-      setNarrowPane("editor");
-    }
-    const target = lastDrawerTriggerRef.current;
-    if (target && target.isConnected) {
-      requestAnimationFrame(() => target.focus({ preventScroll: true }));
-    }
-  }, []);
+    // Window may have been widened after opening the tools on a phone-sized view.
+    setNarrowPane("editor");
+    const target = lastDrawerTriggerRef.current ?? triggerRefs.current[drawerTab] ?? triggerRefs.current.proof;
+    requestAnimationFrame(() => {
+      if (target?.isConnected && target.getClientRects().length) target.focus({ preventScroll: true });
+      else (markdownEditorRef.current ?? htmlEditorRef.current)?.focus();
+    });
+  }, [drawerTab]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -361,9 +408,9 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
       } catch {
         hasSessionEntry = false;
       }
-      const sameOriginReferrer =
-        Boolean(document.referrer) && document.referrer.startsWith(window.location.origin);
-      hasPriorAppPageRef.current = hasSessionEntry || sameOriginReferrer;
+      const prior = document.referrer ? new URL(document.referrer) : null;
+      hasPriorAppPageRef.current = hasSessionEntry ||
+        (prior?.origin === window.location.origin && prior.pathname !== `/editor/${encodeURIComponent(draftId)}`);
     }
     return () => {
       mountedRef.current = false;
@@ -391,20 +438,20 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
       apiJson<{
         wechatAccounts: WechatAccountPublic[];
         aiProviders: AiProviderPublic[];
+        desktopCredentialsOnly: boolean;
         themes: ThemeSummaryView[];
+        creatorPreferences?: CreatorPreferences;
       }>("/api/settings").catch(() => null),
     ]);
 
+    setCanManagePersonas(Boolean(settingsRes?.ok && !settingsRes.data.desktopCredentialsOnly));
     if (settingsRes?.ok) {
       setAccounts(settingsRes.data.wechatAccounts);
       setAiProviders(settingsRes.data.aiProviders ?? []);
       setThemes(settingsRes.data.themes);
-      if (settingsRes.data.wechatAccounts.length > 0) {
-        const def =
-          settingsRes.data.wechatAccounts.find((a) => a.isDefault) ??
-          settingsRes.data.wechatAccounts[0];
-        setSelectedAccountId((prev) => prev || def.id);
-      }
+      setFocusMode(settingsRes.data.creatorPreferences?.focusOnOpen === true);
+      setBackupEnabled(settingsRes.data.creatorPreferences?.autoBackup !== false);
+      setSelectedAccountId(preferredAccount(settingsRes.data.wechatAccounts)?.id ?? "");
     }
 
     if (!draftRes) {
@@ -424,8 +471,16 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     }
 
     activateSavedDraft(draftRes.data.draft);
+    refreshRecovery();
     setLoadState("ready");
-  }, [draftId, activateSavedDraft]);
+    const hash = window.location.hash;
+    if (hash === "#publish-history" || hash === "#theme" || hash === "#proofread") {
+      setFocusMode(false);
+      setDrawerTab(hash === "#theme" ? "theme" : hash === "#proofread" ? "proof" : "check");
+      setDrawerOpen(true);
+      if (window.innerWidth < 960) setNarrowPane("tools");
+    }
+  }, [draftId, activateSavedDraft, refreshRecovery]);
 
   useEffect(() => {
     void loadDraftAndSettings();
@@ -534,6 +589,8 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     if (!current) return;
     const next = { ...current, ...patch };
     editVersionRef.current += 1;
+    setManualCopy(null);
+    capture(next, editVersionRef.current);
     activeDraftRef.current = next;
     dirtyRef.current = true;
     ensureHistoryGuard();
@@ -657,7 +714,13 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
           return null;
         }
 
+        if (res.status === 404 && activeDraftRef.current?.id === sentDraftId) {
+          setSourceUnavailable(true);
+          focusConflictAlert();
+          return null;
+        }
         if (res.status === 409 && res.data.latest) {
+          if (activeDraftRef.current?.id === sentDraftId) setSourceUnavailable(false);
           if (activeDraftRef.current?.id === sentDraftId) {
             setConflictState(res.data.latest);
             setStatusBanner({
@@ -680,6 +743,8 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
         }
 
         const saved = res.data.draft;
+        if (activeDraftRef.current?.id === sentDraftId) setSourceUnavailable(false);
+        retire(sentDraftId, sentEditVersion);
         const current = activeDraftRef.current;
         if (current?.id === sentDraftId && current.revision < saved.revision) {
           if (editVersionRef.current === sentEditVersion) {
@@ -713,12 +778,12 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
         }
       }
     },
-    [focusConflictAlert, setConflictState]
+    [focusConflictAlert, setConflictState, retire]
   );
 
   // Debounced autosave (1200ms after edit, paused on conflict or explicit discard-and-leave)
   useEffect(() => {
-    if (!dirty || !activeDraft || conflictLatest) return;
+    if (!dirty || !activeDraft || conflictLatest || sourceUnavailable) return;
     const timer = setTimeout(() => {
       if (
         !leavingRef.current &&
@@ -730,10 +795,11 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
       }
     }, 1200);
     return () => clearTimeout(timer);
-  }, [dirty, activeDraft, conflictLatest, handleSave]);
+  }, [dirty, activeDraft, conflictLatest, sourceUnavailable, handleSave]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || document.querySelector("dialog[open]")) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         void handleSave();
@@ -789,6 +855,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
       const saved = await ensureSavedForAi();
       if (!saved || activeDraftRef.current?.id !== current.id) return;
       if (activeDraftRef.current.activeMode !== "markdown") return;
+      setFocusMode(false);
       setDrawerTab("ai");
       setDrawerOpen(true);
       if (typeof window !== "undefined" && window.innerWidth < 960) {
@@ -838,7 +905,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     patchLocalDraft({ markdown: nextMarkdown });
     setStatusBanner({
       type: "success",
-      text: position === "start" ? "已将写作人设文首导语插入正文开头。" : "已将写作人设结尾引导插入正文末尾。",
+      text: position === "start" ? "已将片段插入正文开头。" : "已将片段插入正文末尾。",
     });
   }
 
@@ -981,7 +1048,9 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
           author: source.author,
           digest: source.digest,
           markdown: source.markdown,
+          action: "save_editor_copy",
           sourceDraftId: source.id,
+          sourceRevision: source.revision,
           htmlRefined: source.htmlRefined,
           coverAssetId: source.coverAssetId,
           activeMode: source.activeMode,
@@ -1013,6 +1082,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
         });
         return;
       }
+      retire(sentDraftId, sentEditVersion);
       leavingRef.current = true;
       dirtyRef.current = false;
       guardPushedRef.current = false;
@@ -1382,67 +1452,72 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     setSlashState(null);
     if (!currentSlash || !markdownEditorRef.current) return;
     if (item.triggerImagePicker) {
-      markdownEditorRef.current.replaceRange(currentSlash.from, currentSlash.to, "");
-      inlineImgInputRef.current?.click();
+      if (markdownEditorRef.current.replaceSlash(currentSlash, "")) inlineImgInputRef.current?.click();
       return;
     }
     if (item.snippet !== undefined) {
-      markdownEditorRef.current.replaceRange(
-        currentSlash.from,
-        currentSlash.to,
-        item.snippet,
-        item.cursorOffset
-      );
+      markdownEditorRef.current.replaceSlash(currentSlash, item.snippet, item.cursorOffset);
     }
   }
 
   async function handleCopyRichText() {
-    if (!activeDraft) return;
-    const res = await apiJson<{
-      html: string;
-      plainText: string;
-      missingImageCount: number;
-      notice: string;
-      error?: string;
-    }>("/api/render", {
-      method: "POST",
-      body: JSON.stringify({
-        action: "copy_richtext",
-        mode: activeDraft.activeMode,
-        markdown: activeDraft.markdown,
-        htmlRefined: activeDraft.htmlRefined,
-        themeId: activeDraft.themeId,
-        primaryColor: activeDraft.themePrimaryColor,
-        fontSize: activeDraft.themeFontSize,
-        externalLinksAsFootnotes: activeDraft.externalLinksAsFootnotes,
-        hasCover: Boolean(activeDraft.coverAssetId),
-      }),
-    }).catch(() => null);
-    if (!res?.ok) {
-      setStatusBanner({ type: "error", text: res?.data.error ?? "生成富文本失败" });
-      return;
-    }
+    const source = activeDraftRef.current;
+    if (!source || source.id !== draftId || copyingRef.current) return;
+    const version = editVersionRef.current;
+    const current = (written = false) => {
+      if (!mountedRef.current || leavingRef.current || activeDraftRef.current?.id !== source.id ||
+          window.location.pathname !== `/editor/${encodeURIComponent(draftId)}`) return false;
+      if (editVersionRef.current === version && !document.querySelector("dialog[open]")) return true;
+      setStatusBanner({ type: "info", text: written
+        ? "复制期间稿件或操作已变化，剪贴板中可能是旧内容。请重新复制。"
+        : "稿件或操作已变化，没有写入剪贴板。请重新复制。" });
+      return false;
+    };
+
+    copyingRef.current = true;
+    setCopying(true);
     try {
-      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
-        await navigator.clipboard.write([
-          new ClipboardItem({
-            "text/html": new Blob([res.data.html], { type: "text/html" }),
-            "text/plain": new Blob([res.data.plainText], { type: "text/plain" }),
-          }),
-        ]);
-        setStatusBanner({ type: "info", text: `已复制富文本：${res.data.notice}` });
-      } else {
-        await navigator.clipboard.writeText(res.data.plainText);
-        setStatusBanner({
-          type: "info",
-          text: "此浏览器仅支持纯文本复制。请在公众号后台手工排版和补图。",
-        });
+      const res = await apiJson<RichTextCopyResult & { error?: string }>("/api/render", {
+        method: "POST",
+        body: JSON.stringify({
+          action: "copy_richtext",
+          mode: source.activeMode,
+          markdown: source.markdown,
+          htmlRefined: source.htmlRefined,
+          themeId: source.themeId,
+          primaryColor: source.themePrimaryColor,
+          fontSize: source.themeFontSize,
+          externalLinksAsFootnotes: source.externalLinksAsFootnotes,
+          hasCover: Boolean(source.coverAssetId),
+        }),
+      }).catch(() => null);
+      if (!current()) return;
+      if (!res?.ok) {
+        setStatusBanner({ type: "error", text: res?.data.error ?? "生成富文本失败，请重试。" });
+        return;
       }
-    } catch {
-      setStatusBanner({
-        type: "error",
-        text: "没有写入剪贴板。请检查浏览器的剪贴板权限后重试。",
-      });
+      const { html, plainText, notice, missingImageCount, hasCoverReminder } = res.data;
+      try {
+        const rich = typeof ClipboardItem !== "undefined" && !!navigator.clipboard?.write;
+        if (rich) {
+          await navigator.clipboard.write([new ClipboardItem({
+            "text/html": new Blob([html], { type: "text/html" }),
+            "text/plain": new Blob([plainText], { type: "text/plain" }),
+          })]);
+        } else {
+          await navigator.clipboard.writeText(plainText);
+        }
+        // Once handed to the OS a write cannot be revoked. Never report a newer edit as copied.
+        if (current(true)) setStatusBanner({ type: "info", text: rich
+          ? `已复制富文本：${notice}` : "此浏览器仅支持纯文本复制。请在公众号后台手工排版和补图。" });
+      } catch {
+        if (!current()) return;
+        setStatusBanner(null);
+        setManualCopy({ plainText, missingImageCount, hasCoverReminder });
+      }
+    } finally {
+      copyingRef.current = false;
+      if (mountedRef.current) setCopying(false);
     }
   }
 
@@ -1644,7 +1719,9 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     operationHistory && operationHistory.draftId === activeDraft?.id ? operationHistory : null;
   const recentOperations =
     history?.items.filter(
-      (op, index) => index < 5 || (op.status === "pending_verification" && !op.reconciliationAction)
+      (op, index) => index < 5 || (op.status === "pending_verification" && !op.reconciliationAction) ||
+        op.status === "writeback_failed" || op.status === "draft_created" ||
+        (op.wechatDraftId && op.writebackStatus !== "succeeded" && op.writebackStatus !== "not_applicable")
     ) ?? [];
   const saveStatus = conflictLatest
     ? "版本冲突"
@@ -1653,6 +1730,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
       : dirty
         ? "有未保存修改"
         : "已保存到本机";
+  const exportReady = !dirty && !saving && !sourceUnavailable && !conflictLatest;
   const currentThemeName =
     themes.find((t) => t.id === activeDraft?.themeId)?.name ?? activeDraft?.themeId ?? "默认主题";
 
@@ -1663,19 +1741,16 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
     return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>body{margin:0;padding:16px;background:#fff;}</style></head><body>${previewHtml}</body></html>`;
   }, [previewHtml]);
 
-  const accountSelector = (
+  const accountSelector = accounts.length ? (
     <label className="studio-target">
       <span>目标公众号</span>
       <select
         aria-label="选择目标公众号"
         className="studio-control"
         value={selectedAccountId}
-        onChange={(e) => setSelectedAccountId(e.target.value)}
-        disabled={!accounts.length || preparing}
+        onChange={(e) => { remember("wxpub_account", e.target.value); setSelectedAccountId(e.target.value); }}
+        disabled={preparing}
       >
-        {!accounts.length && (
-          <option value="">{loadState === "loading" ? "读取中…" : "未配置公众号"}</option>
-        )}
         {accounts.map((a) => (
           <option key={a.id} value={a.id}>
             {a.name}（{a.appIdMasked}）
@@ -1683,7 +1758,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
         ))}
       </select>
     </label>
-  );
+  ) : null;
 
   if (loadState === "loading") {
     return (
@@ -1750,7 +1825,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
   }
 
   return (
-    <div className="studio editor-shell">
+    <div className="studio editor-shell" data-focus={focusMode}>
       <StudioShellHeader
         activeNav="editor"
         rightSlot={accountSelector}
@@ -1905,15 +1980,16 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
             </button>
             <button
               ref={(el) => {
-                triggerRefs.current.ai = el;
+                triggerRefs.current[writingTool] = el;
               }}
               type="button"
-              data-testid="tool-trigger-ai"
-              aria-expanded={drawerOpen && drawerTab === "ai"}
-              className={`studio-button studio-button-small ${drawerOpen && drawerTab === "ai" ? "studio-button-active" : ""}`}
-              onClick={(e) => openToolDrawer("ai", e.currentTarget)}
+              data-testid={hasAi ? "tool-trigger-ai" : "tool-trigger-proof"}
+              aria-expanded={drawerOpen && drawerTab === writingTool}
+              className={`studio-button studio-button-small ${drawerOpen && drawerTab === writingTool ? "studio-button-active" : ""}`}
+              onClick={(e) => openToolDrawer(writingTool, e.currentTarget)}
             >
-              <Sparkles size={14} aria-hidden="true" /> AI 副驾驶
+              {hasAi ? <><Sparkles size={14} aria-hidden="true" /> AI 副驾驶</>
+                : <><ScanText size={14} aria-hidden="true" /> 文字体检</>}
             </button>
             <span className="editor-cmdbar-divider" aria-hidden="true" />
           </div>
@@ -1921,28 +1997,68 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
           <button
             type="button"
             className="studio-button studio-button-small"
+            ref={copyButtonRef}
+            disabled={copying}
+            aria-busy={copying}
             aria-label="复制富文本（手工补图）"
             onClick={() => void handleCopyRichText()}
           >
-            <ClipboardCopy size={14} aria-hidden="true" /> 复制富文本
+            {copying ? <Loader2 size={14} aria-hidden="true" className="animate-spin" /> : <ClipboardCopy size={14} aria-hidden="true" />}
+            {copying ? "正在复制…" : "复制富文本"}
           </button>
           <button
-            ref={pushActionRef}
             type="button"
-            data-testid="publish-draft-btn"
-            className="studio-button studio-button-primary studio-button-small"
-            disabled={preparing}
-            onClick={() => void handlePreparePublish()}
+            data-testid="export-current-draft"
+            className={`studio-button studio-button-small${accounts.length ? "" : " studio-button-primary"}`}
+            disabled={!exportReady}
+            title={exportReady ? "导出已保存的稿件包或 Markdown" : "请先保存当前稿件并解决版本冲突"}
+            onClick={() => {
+              if (dirtyRef.current || inFlightSaveRef.current || conflictLatestRef.current || !exportReady) return;
+              setExportTarget({ id: activeDraft.id, revision: activeDraft.revision, title: activeDraft.title });
+            }}
           >
-            {preparing ? (
-              <Loader2 size={14} className="animate-spin" aria-hidden="true" />
-            ) : (
-              <Send size={14} aria-hidden="true" />
-            )}
-            {preparing ? "检查中…" : "推送草稿箱"}
+            <FileDown size={14} aria-hidden="true" /> {accounts.length ? "导出" : "导出稿件"}
           </button>
+          {accounts.length > 0 && (
+            <button
+              ref={pushActionRef}
+              type="button"
+              data-testid="publish-draft-btn"
+              className="studio-button studio-button-primary studio-button-small"
+              disabled={preparing}
+              onClick={() => void handlePreparePublish()}
+            >
+              {preparing ? (
+                <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Send size={14} aria-hidden="true" />
+              )}
+              {preparing ? "检查中…" : "推送草稿箱"}
+            </button>
+          )}
         </div>
       </div>
+
+      {exportTarget?.id === activeDraft.id && exportTarget.revision === activeDraft.revision && exportReady && (
+        <ArchiveDialog exportDraft={exportTarget} onClose={() => setExportTarget(null)} />
+      )}
+      {manualCopy && <StudioDialog title="自动复制未完成" eyebrow="手动复制" returnFocusRef={copyButtonRef}
+        onDismiss={() => setManualCopy(null)}>
+        <div className="creator-stack">
+          <p>点「全选文字」后按 Ctrl+C，或使用右键菜单复制。这里只提供纯文字；需要保留排版时，请检查剪贴板权限后重试。</p>
+          {(manualCopy.missingImageCount > 0 || manualCopy.hasCoverReminder) && <p className="studio-muted">
+            {manualCopy.missingImageCount > 0 && `正文有 ${manualCopy.missingImageCount} 张图片，请在粘贴后按编号手动补图。`}
+            {manualCopy.hasCoverReminder && "封面需单独上传。"}
+          </p>}
+          <textarea className="studio-control" aria-label="待手动复制的纯文字" readOnly rows={7} ref={copyTextRef}
+            value={manualCopy.plainText} onFocus={(event) => event.currentTarget.select()} />
+          <div className="studio-dialog-footer">
+            <button type="button" className="studio-button" onClick={() => setManualCopy(null)}>返回写作</button>
+            <button type="button" className="studio-button studio-button-primary"
+              onClick={() => copyTextRef.current?.select()}>全选文字</button>
+          </div>
+        </div>
+      </StudioDialog>}
 
       {/* Narrow viewport switcher (<= 959px): CSS-hides panes without unmounting editor */}
       <nav className="editor-narrow-nav" aria-label="窄窗编辑分区切换">
@@ -1993,8 +2109,21 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
           data-pane="editor"
           aria-label="正文编辑区"
         >
+          <EditorUtilities
+            draft={activeDraft}
+            editor={activeDraft.activeMode === "markdown" ? markdownEditorRef : htmlEditorRef}
+            focus={focusMode}
+            toggleFocus={() => { setNarrowPane("editor"); setDrawerOpen(false); setFocusMode((value) => !value); }}
+            onInsert={(ref) => activeDraftRef.current?.id === draftId &&
+              insertInlineAsset(activeDraft.activeMode, ref, "本机素材")}
+            session={session} pending={pending} warning={warning || backupError}
+            onCopy={() => {
+              refreshRecovery();
+              setStatusBanner({ type: "success", text: "已恢复为本地副本，可在文章库打开。当前稿件没有改动。" });
+            }}
+          />
           <div className="editor-write-scroll">
-            {(conflictLatest || pendingNavHref || pendingBackNav) && (
+            {(sourceUnavailable || conflictLatest || pendingNavHref || pendingBackNav) && (
               <div
                 ref={conflictAlertRef}
                 tabIndex={-1}
@@ -2006,18 +2135,20 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
                 <AlertTriangle size={17} aria-hidden="true" />
                 <div>
                   <p className="font-semibold">
-                    {conflictLatest
+                    {sourceUnavailable
+                      ? "原稿可能已在其他窗口移入回收站。输入仍在本页，请另存本地副本，或先在文章库恢复原稿再保存。"
+                      : conflictLatest
                       ? `修订号冲突（本地 v${activeDraft.revision}，最新 v${conflictLatest.revision}）${pendingBackNav ? " · 已拦截浏览器后退并保留当前编辑" : ""}`
                       : pendingBackNav
                         ? "已拦截浏览器后退：当前稿件存在未保存修改，编辑内容已保留。"
                         : "当前稿件存在未保存修改或保存失败，已阻止离开写作页。"}
                   </p>
                   <div className="flex flex-wrap gap-2 mt-2">
-                    {conflictLatest && (
+                    {!sourceUnavailable && conflictLatest && (
                       <button
                         type="button"
                         className="studio-button studio-button-small"
-                        onClick={() => activateSavedDraft(conflictLatest)}
+                        onClick={() => { retire(draftId, editVersionRef.current); activateSavedDraft(conflictLatest); }}
                       >
                         加载最新版本（放弃本页未保存修改）
                       </button>
@@ -2037,6 +2168,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
                         onClick={() => {
                           // Never clear React dirty/conflict UI state before leaving so unsaved text
                           // is never falsely labeled "已保存到本机" if navigation takes a tick.
+                          retire(draftId, editVersionRef.current);
                           leavingRef.current = true;
                           const dest = pendingNavHref;
                           const wasBack = pendingBackNav;
@@ -2104,7 +2236,9 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
                   patchLocalDraft({ title: e.target.value.replace(/[\r\n]+/g, " ") })
                 }
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") e.preventDefault();
+                  if (e.key !== "Enter" || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                  e.preventDefault();
+                  (markdownEditorRef.current ?? htmlEditorRef.current)?.focus();
                 }}
                 placeholder="输入文章标题（最多 64 字）"
               />
@@ -2113,11 +2247,11 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
                   <button
                     type="button"
                     className="editor-chip-btn"
-                    data-tone={activeDraft.coverAssetId ? "success" : "warn"}
+                    data-tone={activeDraft.coverAssetId ? "success" : selectedAccount ? "warn" : undefined}
                     onClick={(e) => openToolDrawer("meta", e.currentTarget)}
                   >
                     <ImageIcon size={12} aria-hidden="true" />
-                    {activeDraft.coverAssetId ? "已设封面" : "未设封面（建稿必需）"}
+                    {activeDraft.coverAssetId ? "已设封面" : selectedAccount ? "未设封面（建稿必需）" : "添加封面（可选）"}
                   </button>
                   <button
                     type="button"
@@ -2197,6 +2331,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
                   />
                   {slashState && (
                     <SlashCommandPopover
+                      key={slashState.query}
                       state={slashState}
                       onSelect={handleSelectSlashItem}
                       onClose={() => {
@@ -2232,7 +2367,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
             </div>
           </div>
 
-          {activeDraft.activeMode === "markdown" && markdownSelection && (
+          {canRewrite && activeDraft.activeMode === "markdown" && markdownSelection && (
             <div
               className="ai-selection-bar"
               data-testid="ai-selection-bar"
@@ -2314,14 +2449,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
           )}
 
           <div className="wb-editor-foot">
-            <span>
-              {SOURCE_LABEL[activeDraft.sourceType]} · {activeDraft.activeMode.toUpperCase()} ·{" "}
-              {(activeDraft.activeMode === "markdown"
-                ? activeDraft.markdown
-                : activeDraft.htmlRefined ?? ""
-              ).length}{" "}
-              字符
-            </span>
+            <span>{SOURCE_LABEL[activeDraft.sourceType]} · <WritingStats draft={activeDraft} /></span>
             <span>
               <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>S</kbd> 保存
             </span>
@@ -2351,6 +2479,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
             dirty={dirty}
             themes={themes}
             aiProviders={aiProviders}
+            canManagePersonas={canManagePersonas}
             selectedAccount={selectedAccount}
             saveStatus={saveStatus}
             previewStats={
@@ -2388,7 +2517,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
               setReconcileRiskChecked(false);
             }}
             onRetryWriteback={(opId) => void handleRetryWriteback(opId)}
-            onNavigateSettings={(event) => void guardNavigation(event, "/settings")}
+            onNavigateSettings={(event) => void guardNavigation(event, drawerTab === "check" ? "/settings#wechat" : "/settings#ai")}
           />
         )}
       </main>
@@ -2441,7 +2570,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
               )}
             </div>
 
-            <div className="flex flex-wrap gap-2" role="group" aria-label="封面裁切模式">
+            <fieldset className="flex flex-wrap gap-2" aria-label="封面裁切模式">
               <button
                 type="button"
                 data-testid="cover-mode-crop"
@@ -2472,7 +2601,7 @@ export function DraftEditorWorkspace({ draftId }: { draftId: string }) {
               >
                 <Square size={13} aria-hidden="true" /> 保留原图
               </button>
-            </div>
+            </fieldset>
 
             {coverCropModal.error && (
               <div className="studio-note" data-tone="danger" role="alert">

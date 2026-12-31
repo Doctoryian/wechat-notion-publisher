@@ -18,10 +18,10 @@ process.env.WECHAT_APPSECRET = "secret_SHOULD_NEVER_LOAD";
 import { POST as draftPost } from "../src/app/api/drafts/route";
 import { PATCH as draftIdPatch } from "../src/app/api/drafts/[id]/route";
 import { POST as notionPost } from "../src/app/api/notion/route";
-import { POST as publishPost } from "../src/app/api/publish/route";
+import { GET as publishGet, POST as publishPost } from "../src/app/api/publish/route";
 import { POST as renderPost } from "../src/app/api/render/route";
 import { GET as sessionGet } from "../src/app/api/session/route";
-import { POST as settingsPost } from "../src/app/api/settings/route";
+import { GET as settingsGet, POST as settingsPost } from "../src/app/api/settings/route";
 import { GET as wechatDraftsGet } from "../src/app/api/wechat/drafts/route";
 import { saveImageBufferAsAsset } from "../src/lib/assets";
 import {
@@ -31,6 +31,7 @@ import {
   createDraft,
   deleteWechatAccount,
   getDb,
+  getDraft,
   getPublishOperation,
   getWechatAccountCredentials,
   listWechatAccounts,
@@ -52,6 +53,7 @@ let mockServer: http.Server;
 let mockOrigin = "";
 
 const mockStats = {
+  withNotionCover: false,
   wechatTokenCalls: 0,
   wechatTokenForceRefreshCalls: 0,
   wechatBatchgetCalls: 0,
@@ -65,6 +67,8 @@ const mockStats = {
   draftListResponse: null as { status: number; body: string } | null,
   notionDbRetrievePaths: [] as string[],
   notionDsQueryPaths: [] as string[],
+  notionDsQueryBodies: [] as Array<Record<string, unknown>>,
+  notionPageReads: 0,
   notionPageUpdateCalls: 0,
   draftAddMode: "ok" as "ok" | "invalid_json" | "null_json" | "gateway_json",
   notionPageHasStatus: true,
@@ -84,6 +88,8 @@ function resetMockStats() {
   mockStats.draftListResponse = null;
   mockStats.notionDbRetrievePaths = [];
   mockStats.notionDsQueryPaths = [];
+  mockStats.notionDsQueryBodies = [];
+  mockStats.notionPageReads = 0;
   mockStats.notionPageUpdateCalls = 0;
   mockStats.draftAddMode = "ok";
   mockStats.notionPageHasStatus = true;
@@ -220,6 +226,7 @@ before(async () => {
       }
       if (method === "POST" && url.startsWith("/v1/data_sources/")) {
         mockStats.notionDsQueryPaths.push(url);
+        mockStats.notionDsQueryBodies.push(JSON.parse(rawBodyStr || "{}") as Record<string, unknown>);
         res.end(
           JSON.stringify({
             object: "list",
@@ -249,9 +256,23 @@ before(async () => {
         }));
         return;
       }
+      if (method === "GET" && url.startsWith("/v1/blocks/")) {
+        res.end(JSON.stringify({
+          results: [{ id: "p", type: "paragraph", paragraph: { rich_text: [{ plain_text: "来自 Notion 的最新正文" }] } }],
+          has_more: false, next_cursor: null,
+        }));
+        return;
+      }
+      if (method === "GET" && url === "/fixture.png") {
+        res.setHeader("content-type", "image/png");
+        res.end(TINY_PNG);
+        return;
+      }
       if (method === "GET" && url.startsWith("/v1/pages/")) {
+        mockStats.notionPageReads++;
         res.end(
           JSON.stringify({
+            cover: mockStats.withNotionCover ? { type: "external", external: { url: mockOrigin + "/fixture.png" } } : null,
             id: "22222222-2222-2222-2222-222222222222",
             last_edited_time: "2026-11-26T10:00:00.000Z",
             parent: { type: "data_source_id", data_source_id: "ds_resolved_single", database_id: "db_single" },
@@ -473,6 +494,62 @@ describe("P1: 推稿校验在 API 路由层强制兜底（拒绝时不上传素�
     );
     assert.equal(exec2Ok.status, 200);
     assert.equal(mockStats.wechatDraftAddCalls, 1);
+  });
+});
+
+describe("创作者工作台：连接诊断、工作偏好与推稿记录", () => {
+  it("Notion 显式只读检查拒绝同机跨端口，成功不返回文章标题或写入", async () => {
+    resetMockStats();
+    process.env.APP_ALLOWED_MOCK_ORIGINS = mockOrigin;
+    process.env.APP_MOCK_NOTION_BASE_URL = mockOrigin;
+    const source = upsertNotionSource({ name: "只读测试", databaseId: "db_single", token: "ntn_mock_read_only" });
+    const body = { action: "check_notion_read", sourceId: source.id };
+    const cross = makeReq("/api/settings", "POST", body);
+    cross.headers.set("origin", "http://127.0.0.1:3001");
+    assert.equal((await settingsPost(cross)).status, 403);
+    assert.equal((await settingsPost(makeReq("/api/settings", "POST", body, false))).status, 403);
+    assert.equal(mockStats.notionDsQueryBodies.length, 0);
+    const result = await settingsPost(makeReq("/api/settings", "POST", body));
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), { readable: true });
+    assert.equal(mockStats.notionDsQueryBodies[0].page_size, 1);
+    assert.equal(mockStats.notionPageUpdateCalls, 0);
+    assert.equal(mockStats.wechatDraftAddCalls, 0);
+  });
+
+  it("偏好局部保存，拒绝未知键与伪造值，切换本机服务端口也不丢失", async () => {
+    const change = (patch: Record<string, unknown>) =>
+      settingsPost(makeReq("/api/settings", "POST", { action: "update_preferences", patch }));
+    assert.equal((await change({ pageSize: 5, guideDismissed: true })).status, 200);
+    assert.equal((await change({ favoriteThemes: ["tech-blue"], focusOnOpen: true })).status, 200);
+    assert.equal((await change({ autoBackup: "yes" })).status, 400);
+    assert.equal((await change({ pageSize: 500 })).status, 400);
+    assert.equal((await change({ undocumented: true })).status, 400);
+    closeDbForTest();
+    const res = await settingsGet(new NextRequest("http://127.0.0.1:3991/api/settings"));
+    assert.deepEqual((await res.json()).creatorPreferences, {
+      pageSize: 5, guideDismissed: true, favoriteThemes: ["tech-blue"], focusOnOpen: true, autoBackup: true,
+    });
+  });
+
+  it("待处理推稿摘要按原账号和状态筛选，仅返回必要元数据，无正文/凭据/原始错误", async () => {
+    const draft = createDraft({ title: "追踪记录" });
+    const db = getDb();
+    const insert = db.prepare(`INSERT INTO publish_operations (operation_id,draft_id,draft_revision,account_id,snapshot_json,
+      status,writeback_status,wechat_error,created_at,updated_at) VALUES (?,?,1,?,?,?,?,?,'2026','2026')`);
+    const snapshot = JSON.stringify({ title: "追踪记录", accountName: "合成账号", sanitizedHtml: "隐私正文",
+      accountAppId: "不可出现在摘要里" });
+    insert.run("op_x_unknown", draft.id, "archive_account", snapshot, "pending_verification", "pending", "上游隐私");
+    insert.run("op_x_done", draft.id, "archive_account", snapshot, "completed", "succeeded", "");
+    insert.run("op_y", draft.id, "another", snapshot, "asset_failed", "pending", "");
+    const result = await publishGet(makeReq("/api/publish?view=activity&accountId=archive_account&pending=1&page=1", "GET"));
+    assert.equal(result.status, 200);
+    const data = await result.json();
+    assert.equal(data.total, 1);
+    assert.equal(data.items[0].operationId, "op_x_unknown");
+    assert.equal(data.items[0].accountName, "合成账号");
+    assert.doesNotMatch(JSON.stringify(data), /隐私|不可出现在摘要里|snapshot|sourceRef/);
+    assert.equal((await publishGet(makeReq("/api/publish?view=activity&page=-1", "GET"))).status, 400);
   });
 });
 
@@ -775,6 +852,7 @@ describe("P1 & P2: 正式 Notion SDK 断网隔离 (R04) + Database ID 与 Data S
     };
     assert.equal(jsonSingle.resolvedDataSourceId, "ds_resolved_single");
     assert.equal(jsonSingle.items[0]?.title, "解析数据源后的文章");
+    assert.equal(mockStats.notionDsQueryBodies[0]?.page_size, 10);
     assert.equal(mockStats.notionDbRetrievePaths.length, 1);
     assert.equal(
       mockStats.notionDsQueryPaths.some((p) => p.includes("ds_resolved_single")),
@@ -805,6 +883,103 @@ describe("P1 & P2: 正式 Notion SDK 断网隔离 (R04) + Database ID 与 Data S
       dataSources: Array<{ id: string; name: string }>;
     };
     assert.equal(jsonMulti.dataSources.length, 2);
+  });
+});
+
+describe("Notion 重复导入保护", () => {
+  const pageId = "22222222-2222-2222-2222-222222222222";
+  function source() {
+    process.env.APP_ALLOWED_MOCK_ORIGINS = mockOrigin;
+    process.env.APP_MOCK_NOTION_BASE_URL = mockOrigin;
+    return upsertNotionSource({
+      name: "合成选题库", dataSourceId: "ds_resolved_single", token: "ntn_local_fixture",
+      writebackEnabled: true,
+    }).id;
+  }
+  function request(sourceId: string, args: Record<string, unknown> = {}) {
+    return notionPost(makeReq("/api/notion", "POST", {
+      action: "import_page", pageUrlOrId: pageId, sourceId, fromDatabase: true, ...args,
+    }));
+  }
+
+  it("先按来源和规范化 ID 查重，取消不读取远端；确认的最新副本不继承回写身份", async () => {
+    resetMockStats();
+    const id = source();
+    const original = createDraft({
+      sourceType: "notion_db", sourceRef: { notionSourceId: id, pageId },
+      title: "保留本机修改", markdown: "本机未发布版本",
+    });
+    const duplicate = await request(id, {
+      pageUrlOrId: "https://www.notion.so/article-" + pageId.replaceAll("-", ""), fromDatabase: false,
+    });
+    assert.equal(duplicate.status, 409);
+    const { existingDraft } = await duplicate.json();
+    assert.deepEqual(existingDraft, { id: original.id, title: original.title, updatedAt: original.updatedAt });
+    assert.equal((await request(id, { copyOfDraftId: "draft_stale" })).status, 409);
+    assert.equal(mockStats.notionPageReads, 0);
+    const listing = await request(id, { action: "list_database" });
+    assert.equal((await listing.json()).items[0].existingDraft.id, original.id);
+    const copied = await request(id, { copyOfDraftId: original.id });
+    assert.equal(copied.status, 201);
+    const copy = (await copied.json()).draft;
+    assert.notEqual(copy.id, original.id);
+    assert.equal(copy.sourceType, "local");
+    assert.equal(copy.sourceRef, null);
+    assert.match(copy.markdown, /来自 Notion 的最新正文/);
+    assert.deepEqual(getDraft(original.id), original);
+    assert.equal(mockStats.notionPageReads, 1);
+    const other = source();
+    assert.equal((await request(other, { copyOfDraftId: original.id })).status, 409);
+    assert.equal(mockStats.notionPageReads, 1);
+    const imported = await request(other);
+    assert.equal(imported.status, 201);
+    assert.equal((await imported.json()).draft.sourceRef.notionSourceId, other);
+    assert.equal(mockStats.notionPageUpdateCalls, 0);
+  });
+
+  it("并发首次导入最多落下一份关联稿，并保留原来的单页/数据库语义", async () => {
+    const id = source();
+    const results = await Promise.all([request(id), request(id, { fromDatabase: false })]);
+    assert.deepEqual(results.map((r) => r.status).sort(), [201, 409]);
+    const createdResponse = results.find((r) => r.status === 201);
+    assert.ok(createdResponse);
+    const winner = (await createdResponse.json()).draft;
+    const conflict = await results.find((r) => r.status === 409)?.json();
+    assert.equal(conflict.existingDraft.id, winner.id);
+    assert.equal(winner.sourceType, results[0].status === 201 ? "notion_db" : "notion_page");
+    assert.equal(winner.sourceRef.pageId, pageId);
+  });
+
+  it("并发导入和写入回滚不产生多余封面，也不影响已提交的素材", async () => {
+    const id = source();
+    const dir = path.join(tempDataDir, "assets");
+    const paths = () => fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+    const count = () => Number(getDb().prepare("SELECT count(*) n FROM assets").get()?.n);
+    const n = count(), files = paths();
+    mockStats.withNotionCover = true;
+    try {
+      const results = await Promise.all([request(id), request(id)]);
+      assert.deepEqual(results.map((r) => r.status).sort(), [201, 409]);
+      const createdResponse = results.find((r) => r.status === 201);
+      assert.ok(createdResponse);
+      const draft = (await createdResponse.json()).draft;
+      assert.ok(draft.coverAssetId);
+      const winnerFiles = paths();
+      assert.equal(winnerFiles.length, files.length + 1);
+      assert.equal(count(), n + 1);
+      getDb().exec("CREATE TEMP TRIGGER fail_import BEFORE INSERT ON drafts BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+      try {
+        const response = await request(source());
+        assert.ok(response.status >= 400);
+      } finally {
+        getDb().exec("DROP TRIGGER fail_import");
+      }
+      assert.equal(count(), n + 1);
+      assert.deepEqual(paths(), winnerFiles);
+      assert.equal(getDraft(draft.id)?.coverAssetId, draft.coverAssetId);
+    } finally {
+      mockStats.withNotionCover = false;
+    }
   });
 });
 

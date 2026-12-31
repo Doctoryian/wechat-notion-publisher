@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { verifyWindowsResources } from "./desktop-package-check.mjs";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -13,38 +13,6 @@ import vm from "node:vm";
 const desktop = createRequire(new URL("../desktop/package.json", import.meta.url));
 const asar = desktop("@electron/asar");
 const fixtureNotes = "写作体验改进\n<img src=x onerror=alert(1)> 只作文本，不解析 HTML。";
-
-// Read the actual PE resources, not the builder flags or the shell's cached icons.
-function verifyWindowsResources(archive, version) {
-  const { NtExecutable, NtExecutableResource, Resource, Data } = desktop("resedit");
-  const { releaseProduct, fileName } = desktop("./release-update.cjs");
-  const icons = Data.IconFile.from(fs.readFileSync(desktop.resolve("./workbench.ico"))).icons;
-  const appDir = path.dirname(path.dirname(archive));
-  const app = path.join(appDir, releaseProduct.executableName + ".exe");
-  for (const file of [app, path.join(path.dirname(appDir), fileName(version))]) {
-    const { entries } = NtExecutableResource.from(NtExecutable.from(fs.readFileSync(file)));
-    const [info] = Resource.VersionInfo.fromEntries(entries);
-    const values = info.getStringValues(info.getAllLanguagesForStringValues()[0]);
-    assert.equal(values.ProductName, releaseProduct.productName);
-    assert.equal(values.FileDescription, releaseProduct.productName);
-    assert.equal(values.FileVersion, version);
-    assert.equal(values.ProductVersion, file === app ? version + ".0" : version);
-    const [group] = Resource.IconGroupEntry.fromEntries(entries);
-    assert.equal(group.icons.length, icons.length);
-    for (const { data } of icons) {
-      const frame = group.icons.find((icon) => (icon.width || 256) === data.width && icon.width === icon.height);
-      const resource = entries.find((e) => e.type === 3 && e.id === frame?.iconID && e.lang === group.lang);
-      assert.ok(resource && Buffer.from(resource.bin).equals(Buffer.from(data.bin)), "wrong icon at " + data.width);
-    }
-    if (file === app) {
-      const integrity = entries.find((e) => e.type === "INTEGRITY" && e.id === "ELECTRONASAR");
-      const record = JSON.parse(Buffer.from(integrity.bin)).find((e) => e.file === "resources\\app.asar");
-      assert.equal(record.alg, "SHA256");
-      assert.equal(record.value, createHash("sha256").update(asar.getRawHeader(archive).headerString).digest("hex"));
-    }
-  }
-  console.log("PE PASS product name, version, " + icons.length + " icon sizes, setup and ASAR integrity");
-}
 
 function simulateShell(resources, dir, origin) {
   const archive = path.join(resources, "app.asar");
@@ -164,21 +132,21 @@ function installBridge(preload) {
   const listeners = new Set();
   const pending = new Map();
   let sequence = 0;
-  window.__reply = (id, body, failed) => {
+  globalThis.__reply = (id, body, failed) => {
     const p = pending.get(id);
     if (!p) return;
     pending.delete(id);
     if (failed) p.reject(new Error("Blocked test command"));
     else p.resolve(body);
   };
-  window.__state = (state) => listeners.forEach((fn) => fn(null, state));
+  globalThis.__state = (state) => listeners.forEach((fn) => { fn(null, state); });
   const electron = {
-    contextBridge: { exposeInMainWorld: (name, api) => { window[name] = api; } },
+    contextBridge: { exposeInMainWorld: (name, api) => { globalThis[name] = api; } },
     ipcRenderer: {
       invoke: (_name, action, value) => new Promise((resolve, reject) => {
         const id = ++sequence;
         pending.set(id, { resolve, reject });
-        window.__desktopAction(JSON.stringify({ id, action, value }));
+        globalThis.__desktopAction(JSON.stringify({ id, action, value }));
       }),
       on: (_name, fn) => listeners.add(fn), removeListener: (_name, fn) => listeners.delete(fn),
     },
@@ -279,11 +247,98 @@ export async function verifyDesktopUi({ cdp, dir, resources, origin }) {
       ...(type === "keyDown" && key === "Enter" ? { text: "\r", unmodifiedText: "\r" } : {}),
     });
   };
+  await cdp.goto(origin + "/");
+  await wait(el("desktop-consent") + " && document.querySelector('.creator-continue')");
+  for (const [width, height] of [[1366, 768], [820, 680], [390, 844]]) {
+    await cdp.setViewport(width, height);
+    const unobstructed = await cdp.evalJs(`(async () => {
+      await document.fonts.ready;
+      const panel = document.querySelector(".creator-update-choice");
+      if (!panel || document.querySelector("[data-testid='desktop-update-notice']") ||
+        ["absolute","fixed","sticky"].includes(getComputedStyle(panel).position) ||
+        document.documentElement.scrollWidth > document.documentElement.clientWidth) return false;
+      const targets = [document.querySelector(".creator-continue"), document.querySelector('[href*="view=all"]'),
+        document.querySelector("[data-tool=archive]"), document.querySelector("[data-testid=desktop-manual-only]")];
+      return targets.every(node => {
+        if (!node) return false;
+        node.scrollIntoView({block:"center",behavior:"instant"});
+        const r=node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+      });
+    })()`);
+    assert.equal(unobstructed, true, "first-run desktop controls obscured at " + width);
+  }
+  assert.equal((await invoke("state")).autoCheck, null);
+  assert.equal(mock.checks, 0);
+  assert.equal(mock.timers.size, 0);
+  pass("undecided update setting stays inline and non-blocking across three viewport sizes");
   await cdp.setViewport(1440, 900);
   await cdp.goto(origin + "/settings");
   await status("idle");
   assert.equal(await cdp.evalJs(el("desktop-current-version") + ".textContent"), "当前版本 v" + version);
+  assert.equal(await cdp.evalJs("document.querySelector('.settings-main h1').innerText"), "连接设置");
   await wait(el("desktop-consent"));
+  await wait(el("desktop-settings") + "?.getClientRects().length && " + el("local-diagnostics") + "?.innerText.includes('本机存储可读')");
+  assert.equal(await cdp.evalJs(el("settings-group-scripts")), null);
+  assert.equal(await cdp.evalJs(el("settings-group-desktop") + ".getAttribute('aria-current')"), "page");
+  await cdp.evalJs(el("desktop-local-notes") + ".querySelector('summary').click();true");
+  await wait(el("desktop-local-notes") + ".open");
+  const notes = await cdp.evalJs(el("desktop-local-notes") + ".innerText");
+  assert.ok(notes.includes("当前版本 v" + version) && notes.includes("更新通道") && notes.includes("备份"));
+  await click("settings-group-wechat");
+  await wait("document.body.innerText.includes('合成公众号') && !" + el("desktop-settings") + ".getClientRects().length");
+  // Exercise the actual desktop session policy without touching the OS clipboard or opening web links.
+  assert.equal(await cdp.evalJs("document.querySelectorAll('a.settings-guide-link[target=_blank]').length"), 0);
+  await cdp.evalJs(`(() => {
+    globalThis.__copied = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      writeText: async (str) => {
+        if (globalThis.__denyCopy) throw new Error("mock permission denied");
+        globalThis.__copied.push(str);
+      }
+    }});
+    return true;
+  })()`);
+  const addresses = [
+    ["wechat", "微信公众平台", "https://mp.weixin.qq.com/"],
+    ["notion", "Notion 集成管理页", "https://www.notion.so/profile/integrations"],
+    ["ai", "官方模型目录", "https://api-docs.deepseek.com/quick_start/pricing/"],
+    ["ai", "DeepSeek 控制台", "https://platform.deepseek.com/api_keys"],
+  ];
+  try {
+    for (const [index, [group, label, address]] of addresses.entries()) {
+      await click("settings-group-" + group);
+      const button = "[...document.querySelectorAll('button.settings-guide-link')].find(b=>b.textContent.includes(" +
+        JSON.stringify(label) + "))";
+      await wait(button);
+      await cdp.evalJs("(()=>{const section=(" + button + ").closest('details'); if(section) section.open=true;return true;})()");
+      await wait("(" + button + ").getClientRects().length");
+      await cdp.evalJs("(" + button + ").click();true");
+      await wait("globalThis.__copied.length === " + (index + 1));
+      assert.equal(await cdp.evalJs("globalThis.__copied.at(-1)"), address);
+      await wait("(" + button + ").parentElement.innerText.includes('已复制')");
+    }
+    await cdp.evalJs("globalThis.__denyCopy=true;document.querySelector('.settings-advanced button.settings-guide-link').focus();true");
+    await press("Enter", 13);
+    await wait("document.querySelector('input.setup-address-fallback')?.readOnly");
+    await press("Tab", 9);
+    await wait("document.hasFocus() && document.activeElement.matches('input.setup-address-fallback')");
+    const selected = await cdp.evalJs(`(() => {
+      const input = document.activeElement;
+      return input.value.slice(input.selectionStart,input.selectionEnd);
+    })()`);
+    assert.equal(selected, addresses[2][2]);
+    assert.equal(await cdp.evalJs("globalThis.__copied.length"), 4);
+    assert.equal(mock.checks, 0);
+    assert.deepEqual(mock.links, []);
+  } finally {
+    await cdp.evalJs("delete navigator.clipboard;delete globalThis.__copied;delete globalThis.__denyCopy;true");
+  }
+  pass("four fixed setup addresses, selectable fallback after clipboard denial, no new windows or requests");
+  await click("settings-group-desktop");
+  await wait(el("desktop-settings") + ".getClientRects().length");
+  await cdp.evalJs(el("desktop-local-notes") + ".querySelector('summary').click();true");
+  pass("packaged version notes, connection groups, local diagnostics, no script entry");
   await capture("desktop-consent-1440", 1440, 900);
   await capture("desktop-consent-820", 820, 680);
   assert.equal(mock.checks, 0);
@@ -304,9 +359,13 @@ export async function verifyDesktopUi({ cdp, dir, resources, origin }) {
   await wait(el("desktop-login") + ".checked");
   await click("desktop-open-data");
   await click("desktop-uninstall");
+  await click("desktop-programs");
+  assert.ok(await cdp.evalJs(el("desktop-settings") + ".textContent.includes('Wechat Notion Workbench')"));
+  assert.ok(await cdp.evalJs(el("desktop-settings") + ".textContent.includes('F5')"));
   await click("desktop-login");
   await wait("!" + el("desktop-login") + ".checked");
-  assert.deepEqual(mock.links, [path.join(dir, "WechatNotionWorkbench", "data"), "ms-settings:appsfeatures"]);
+  assert.deepEqual(mock.links, [path.join(dir, "WechatNotionWorkbench", "data"), "ms-settings:appsfeatures",
+    path.win32.join(process.env.SystemRoot, "System32", "appwiz.cpl")]);
   const prefs = JSON.parse(fs.readFileSync(path.join(dir, "profile/workbench/desktop-preferences.json"), "utf8"));
   assert.equal(prefs.closeBehavior, "quit");
   assert.equal(prefs.minimizeBehavior, "tray");
@@ -320,6 +379,36 @@ export async function verifyDesktopUi({ cdp, dir, resources, origin }) {
   await click("desktop-check-update");
   await status("available");
   assert.equal(mock.checks, 2);
+  await assert.rejects(invoke("later", version), /版本/);
+  await assert.rejects(invoke("skip", null), /版本/);
+  for (const group of ["wechat", "notion", "ai", "themes"]) {
+    await click("settings-group-" + group);
+    await wait(el("desktop-update-link") + "?.getClientRects().length");
+    assert.ok((await cdp.evalJs(el("desktop-update-link") + ".textContent")).includes("v" + mock.version));
+    assert.equal(await cdp.evalJs(el("desktop-settings") + ".getClientRects().length"), 0);
+    assert.equal(await cdp.evalJs(el("desktop-update-notice")), null);
+    assert.equal(await cdp.evalJs("document.documentElement.scrollWidth > document.documentElement.clientWidth"), false);
+  }
+  await click("desktop-update-link");
+  await wait(el("desktop-settings") + ".getClientRects().length && !" + el("desktop-update-link"));
+  pass("all connection groups show one explicit update entry, returning to details without extra checks");
+  // The desktop IPC is independent of the local settings API. A first-load failure must not hide both entries.
+  await cdp.send("Network.setBlockedURLs", { urls: [`${origin}/api/settings*`] });
+  try {
+    await cdp.goto(`${origin}/settings?fixture=offline#wechat`);
+    await wait("document.body.innerText.includes('重试读取') && window.workbenchDesktop");
+    await status("available");
+    assert.ok(await cdp.evalJs(`${el("desktop-update-link")}?.getClientRects().length > 0`),
+      "a failed settings load must leave an accessible update entry");
+    await click("desktop-update-link");
+    await wait(`${el("desktop-settings")}.getClientRects().length && !${el("desktop-update-link")}`);
+  } finally {
+    await cdp.send("Network.setBlockedURLs", { urls: [] });
+  }
+  await cdp.evalJs("[...document.querySelectorAll('button')].find(b => b.innerText === '重试读取').click();true");
+  await wait(`${el("settings-group-desktop")}?.getAttribute('aria-current') === 'page'`);
+  assert.equal(mock.checks, 2);
+  pass("first-load settings failure and retry keep version details accessible without another update check");
   await wait(el("desktop-open-release"));
   assert.equal(await cdp.evalJs(el("desktop-install-update")), null);
   assert.equal(await cdp.evalJs(el("desktop-release-notes") + ".textContent"), fixtureNotes);
@@ -328,6 +417,12 @@ export async function verifyDesktopUi({ cdp, dir, resources, origin }) {
   await click("desktop-open-release");
   await click("desktop-skip-update");
   await wait(el("desktop-unskip-update"));
+  await assert.rejects(invoke("restore", version), /版本/);
+  await click("settings-group-notion");
+  await wait("!" + el("desktop-settings") + ".getClientRects().length");
+  assert.equal(await cdp.evalJs(el("desktop-update-link")), null);
+  await click("settings-group-desktop");
+  await wait(el("desktop-settings") + ".getClientRects().length");
   assert.equal(mock.links.at(-1), "https://github.com/Doctoryian/wechat-notion-publisher/releases/tag/v0.10.0");
   await assert.rejects(invoke("install", mock.version), /手动/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "profile/workbench/desktop-preferences.json"), "utf8")).skippedVersion, mock.version);

@@ -4,8 +4,6 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowDownToLine,
-  ArrowUpToLine,
   CheckCircle2,
   Crop,
   Image as ImageIcon,
@@ -14,25 +12,22 @@ import {
   MessageSquare,
   RotateCcw,
   ShieldCheck,
-  SlidersHorizontal,
   Sparkles,
   Square,
   Wand2,
   X,
 } from "lucide-react";
 import { EmptyState, StudioField } from "../workbench-ui";
-import { AiAuditTab } from "./ai-audit-tab";
+import { AiAuditTab, useLocalArticleIssues } from "./ai-audit-tab";
 import { AiChatTab } from "./ai-chat-tab";
-import { AiPersonaDialog } from "./ai-persona-dialog";
+import { WritingPersonaPicker } from "./ai-persona-dialog";
 import type { PendingQuickRewrite } from "./editor-tool-drawer";
 import type { MarkdownSelectionSnapshot } from "./markdown-editor-surface";
 import { apiJson, apiSseStream } from "@/lib/client-api";
 import { getAiTaskAvailability, isMarkdownAiTask } from "@/lib/ai-presets";
-import { runLocalComplianceAudit } from "@/lib/compliance-check";
 import { transformCoverTo235 } from "@/lib/cover-image-client";
 import type {
   AiCandidateRecord,
-  AiPersonaRecord,
   AiProviderPublic,
   AiTaskType,
   LocalDraft,
@@ -152,27 +147,7 @@ export function AiCopilotPane({
   const [candidate, setCandidate] = useState<AiCandidateRecord | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Personas
-  const [personas, setPersonas] = useState<AiPersonaRecord[]>([]);
   const [selectedPersonaId, setSelectedPersonaId] = useState("");
-  const [personaDialogOpen, setPersonaDialogOpen] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    void apiJson<{ personas?: AiPersonaRecord[] }>("/api/ai/personas")
-      .then((res) => {
-        if (!active || !res.ok || !res.data.personas) return;
-        setPersonas(res.data.personas);
-        const defaultCustom = res.data.personas.find((p) => !p.builtin && p.isDefault);
-        if (defaultCustom) {
-          setSelectedPersonaId((prev) => prev || defaultCustom.id);
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
-  }, []);
 
   // Keep live selection synced into lockedSelection when user selects text in editor
   useEffect(() => {
@@ -180,13 +155,6 @@ export function AiCopilotPane({
       setLockedSelection(markdownSelection);
     }
   }, [markdownSelection]);
-
-  // Clear stale locked selection when switching draft & abort on unmount
-  useEffect(() => {
-    setLockedSelection(null);
-    setStreamingText("");
-    setErrorMsg("");
-  }, [activeDraft.id]);
 
   useEffect(() => {
     return () => {
@@ -208,22 +176,13 @@ export function AiCopilotPane({
     const assigned = findAssignedProviderId(aiProviders, effectiveProviderTask);
     if (assigned) setSelectedProviderId(assigned);
   }, [aiProviders, effectiveProviderTask, selectedProvider]);
-  const selectedPersona = personas.find((p) => p.id === selectedPersonaId) ?? null;
 
   const paragraphs = useMemo(
     () => splitParagraphPreviews(activeDraft.markdown),
     [activeDraft.markdown]
   );
 
-  const localAuditCount = useMemo(
-    () =>
-      runLocalComplianceAudit({
-        title: activeDraft.title,
-        digest: activeDraft.digest,
-        markdown: activeDraft.markdown,
-      }).length,
-    [activeDraft.title, activeDraft.digest, activeDraft.markdown]
-  );
+  const localIssues = useLocalArticleIssues(activeDraft);
 
   const effectiveSelection = markdownSelection ?? lockedSelection;
   const taskMeta = TASK_LABELS[taskType];
@@ -548,7 +507,7 @@ export function AiCopilotPane({
         >
           <ShieldCheck size={13} aria-hidden="true" />
           <span>发前体检</span>
-          {localAuditCount > 0 && <span className="studio-counter">{localAuditCount}</span>}
+          {localIssues.length > 0 && <span className="studio-counter">{localIssues.length}</span>}
         </button>
       </div>
 
@@ -581,73 +540,19 @@ export function AiCopilotPane({
           {aiProviders.length > 0 && !eligibleProviders.some((provider) => provider.hasApiKey) && (
             <p className="studio-muted text-xs" role="status">
               没有已配置密钥且适用于此任务的模型。
-              <Link href="/settings" onNavigate={onSettingsNavigate}>
+              <Link href="/settings#ai" onNavigate={onSettingsNavigate}>
                 前往连接设置分配任务
               </Link>
             </p>
           )}
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor="ai-persona-select" className="text-xs font-semibold text-slate-700">
-                写作人设（风格与文首/文末）
-              </label>
-              <button
-                type="button"
-                data-testid="ai-persona-manage-btn"
-                className="studio-button studio-button-small studio-button-ghost"
-                onClick={() => setPersonaDialogOpen(true)}
-              >
-                <SlidersHorizontal size={12} aria-hidden="true" /> 管理人设
-              </button>
-            </div>
-            <select
-              id="ai-persona-select"
-              data-testid="ai-persona-select"
-              aria-label="选择写作人设"
-              className="studio-control"
-              value={selectedPersonaId}
-              disabled={running || applying}
-              onChange={(e) => setSelectedPersonaId(e.target.value)}
-            >
-              <option value="">不叠加人设（按默认编辑口吻）</option>
-              {personas.map((persona) => (
-                <option key={persona.id} value={persona.id}>
-                  {persona.name}
-                  {persona.builtin ? "（内置）" : persona.isDefault ? "（默认）" : "（自定义）"}
-                </option>
-              ))}
-            </select>
-            {selectedPersona &&
-              (selectedPersona.headerSnippet.trim() || selectedPersona.footerSnippet.trim()) && (
-                <div className="flex flex-wrap gap-1.5 pt-0.5">
-                  {selectedPersona.headerSnippet.trim() && (
-                    <button
-                      type="button"
-                      data-testid="ai-insert-header-snippet"
-                      className="studio-button studio-button-small"
-                      onClick={() =>
-                        onInsertPersonaSnippet("start", selectedPersona.headerSnippet)
-                      }
-                    >
-                      <ArrowUpToLine size={12} aria-hidden="true" /> 插文首
-                    </button>
-                  )}
-                  {selectedPersona.footerSnippet.trim() && (
-                    <button
-                      type="button"
-                      data-testid="ai-insert-footer-snippet"
-                      className="studio-button studio-button-small"
-                      onClick={() =>
-                        onInsertPersonaSnippet("end", selectedPersona.footerSnippet)
-                      }
-                    >
-                      <ArrowDownToLine size={12} aria-hidden="true" /> 插文末
-                    </button>
-                  )}
-                </div>
-              )}
-          </div>
+          <WritingPersonaPicker
+            selectedId={selectedPersonaId}
+            onSelect={setSelectedPersonaId}
+            onInsert={onInsertPersonaSnippet}
+            canInsert={activeDraft.activeMode === "markdown"}
+            disabled={running || applying}
+          />
         </div>
       )}
 
@@ -658,7 +563,7 @@ export function AiCopilotPane({
             <p className="mb-2">
               配置 DeepSeek / Gemini / OpenAI 等兼容服务后，可按需触发划词改写、流式润色、多轮对话与配图；本地发前体检无需配置即可直接使用。
             </p>
-            <Link className="studio-button" href="/settings" onNavigate={onSettingsNavigate}>
+            <Link className="studio-button" href="/settings#ai" onNavigate={onSettingsNavigate}>
               前往连接设置添加模型
             </Link>
           </EmptyState>
@@ -965,9 +870,9 @@ export function AiCopilotPane({
                 {candidate.taskType === "title_digest" && (
                   <div className="space-y-2 text-xs">
                     <div className="font-semibold">备选标题（微信上限 64 字）</div>
-                    {(candidate.titles ?? []).map((t, i) => (
+                    {Array.from(new Map(candidate.titles?.map((item) => [item.text, item])).values()).map((t) => (
                       <div
-                        key={i}
+                        key={t.text}
                         className="wb-operation-card flex items-start justify-between gap-2"
                       >
                         <div className="min-w-0">
@@ -1187,22 +1092,13 @@ export function AiCopilotPane({
       {subTab === "audit" && (
         <AiAuditTab
           activeDraft={activeDraft}
+          localIssues={localIssues}
           dirty={dirty}
           selectedProvider={selectedProvider}
           selectedPersonaId={selectedPersonaId}
           onEnsureSavedForAi={onEnsureSavedForAi}
           onJumpToMarkdownLine={onJumpToMarkdownLine}
           onStatusBanner={onStatusBanner}
-        />
-      )}
-
-      {personaDialogOpen && (
-        <AiPersonaDialog
-          personas={personas}
-          selectedPersonaId={selectedPersonaId}
-          onSelectPersona={setSelectedPersonaId}
-          onPersonasChange={setPersonas}
-          onClose={() => setPersonaDialogOpen(false)}
         />
       )}
     </div>

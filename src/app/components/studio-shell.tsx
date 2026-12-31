@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, type ReactNode } from "react";
-import { FolderOpen, Home, Settings, ShieldCheck } from "lucide-react";
+import { Files, House, SlidersHorizontal, ShieldCheck } from "lucide-react";
 import { StudioBrand } from "../workbench-ui";
 
 export type StudioNavKey = "home" | "drafts" | "editor" | "settings";
@@ -31,10 +31,10 @@ export function StudioShellHeader({
       }
     }
   }, [activeNav]);
-  const navItems: Array<{ key: StudioNavKey; href: string; label: string; icon: typeof Home }> = [
-    { key: "home", href: "/", label: "工作台", icon: Home },
-    { key: "drafts", href: "/drafts", label: "文章库", icon: FolderOpen },
-    { key: "settings", href: "/settings", label: "连接设置", icon: Settings },
+  const navItems: Array<{ key: StudioNavKey; href: string; label: string; icon: typeof House }> = [
+    { key: "home", href: "/", label: "工作台", icon: House },
+    { key: "drafts", href: "/drafts", label: "文章库", icon: Files },
+    { key: "settings", href: "/settings", label: "连接设置", icon: SlidersHorizontal },
   ];
 
   return (
@@ -44,7 +44,7 @@ export function StudioShellHeader({
           href="/"
           aria-label="返回公众号写作工作台首页"
           onNavigate={onNavigate ? (event) => onNavigate(event, "/") : undefined}
-          className="studio-brand"
+          className="studio-home-link"
         >
           <StudioBrand />
         </Link>

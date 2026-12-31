@@ -7,6 +7,7 @@ import { markdown } from "@codemirror/lang-markdown";
 import { defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { Annotation, Compartment, EditorState, Text } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, placeholder as cmPlaceholder } from "@codemirror/view";
+import type { TextRange } from "@/lib/editor-utilities";
 import { isAcceptedLocalImageFile } from "@/lib/cover-image-client";
 
 const externalSyncAnnotation = Annotation.define<boolean>();
@@ -48,10 +49,12 @@ export interface MarkdownEditorHandle {
   applyFormat: (action: MarkdownFormatAction) => void;
   insertAtCursor: (text: string) => void;
   insertAtCaret: (text: string) => void;
-  replaceRange: (from: number, to: number, text: string, cursorOffset?: number) => void;
+  replaceSlash: (trigger: SlashTriggerState, text: string, cursorOffset?: number) => boolean;
   getSelection: () => { from: number; to: number } | null;
   insertHtmlImage: (assetRef: string, label?: string) => boolean;
   replaceDocument: (text: string) => boolean;
+  revealRange: (range: TextRange) => void;
+  replaceMatches: (source: string, ranges: TextRange[], replacement: string) => boolean;
   jumpToLine: (line: number, column: number, length: number) => void;
   getDoc: () => string;
   focus: () => void;
@@ -69,7 +72,7 @@ interface Cm6HostElement extends HTMLDivElement {
 }
 
 function computeSlashState(view: EditorView): SlashTriggerState | null {
-  if (view.composing) return null;
+  if (!view.hasFocus || view.composing || view.compositionStarted) return null;
   const sel = view.state.selection.main;
   if (!sel.empty) return null;
   const line = view.state.doc.lineAt(sel.head);
@@ -215,6 +218,21 @@ export const MarkdownEditorSurface = forwardRef<
     };
 
     const domHandlers = EditorView.domEventHandlers({
+      blur() {
+        onSlashRef.current?.(null);
+        return false;
+      },
+      compositionstart() {
+        onSlashRef.current?.(null);
+        return false;
+      },
+      compositionend(_event, view) {
+        // Let CodeMirror commit the candidate before matching the final query.
+        queueMicrotask(() => {
+          if (viewRef.current === view) onSlashRef.current?.(computeSlashState(view));
+        });
+        return false;
+      },
       paste(event) {
         const dt = event.clipboardData;
         if (!dt) return false;
@@ -443,6 +461,23 @@ export const MarkdownEditorSurface = forwardRef<
         view.focus();
         return true;
       },
+      revealRange(range) {
+        const view = viewRef.current;
+        if (!view || view.composing || range.from < 0 || range.to > view.state.doc.length) return;
+        view.dispatch({ selection: { anchor: range.from, head: range.to }, scrollIntoView: true });
+      },
+      replaceMatches(source, ranges, replacement) {
+        const view = viewRef.current;
+        if (!view || view.composing || !ranges.length || view.state.sliceDoc() !== source) return false;
+        const insert = Text.of(replacement.split(/\r\n?|\n/));
+        view.dispatch({
+          changes: ranges.map(({ from, to }) => ({ from, to, insert })),
+          selection: { anchor: ranges[0].from + insert.length },
+          scrollIntoView: true,
+          annotations: isolateHistory.of("full"),
+        });
+        return true;
+      },
       replaceDocument(text) {
         const view = viewRef.current;
         if (!view || view.composing) return false;
@@ -491,9 +526,14 @@ export const MarkdownEditorSurface = forwardRef<
         });
         view.focus();
       },
-      replaceRange(from: number, to: number, rawText: string, cursorOffset?: number) {
+      replaceSlash(trigger, rawText, cursorOffset) {
         const view = viewRef.current;
-        if (!view) return;
+        if (!view) return false;
+        const current = computeSlashState(view);
+        if (!current || current.from !== trigger.from || current.to !== trigger.to || current.query !== trigger.query) {
+          return false;
+        }
+        const { from, to } = current;
         const lb = view.state.lineBreak;
         const normalized = normalizeNewlinesForDoc(rawText, lb);
         const inserted = Text.of(normalized.split(lb));
@@ -507,6 +547,7 @@ export const MarkdownEditorSurface = forwardRef<
           scrollIntoView: true,
         });
         view.focus();
+        return true;
       },
       applyFormat(action: MarkdownFormatAction) {
         const view = viewRef.current;

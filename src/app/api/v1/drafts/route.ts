@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { downloadAndSaveRemoteAsset } from "@/lib/assets";
+import { importNotionDraft } from "@/lib/notion-import";
 import {
   createDraft,
   getDraft,
@@ -9,12 +9,9 @@ import {
 import { validateLocalApiV1Request } from "@/lib/local-api-auth";
 import {
   classifyNotionError,
-  convertNotionBlocksToMarkdown,
   createOfficialNotionAdapter,
   extractNotionPageId,
-  extractPageMetadata,
 } from "@/lib/notion";
-import { redactSecrets } from "@/lib/security";
 import type { ThemeId } from "@/lib/types";
 
 export async function GET(req: NextRequest) {
@@ -74,56 +71,11 @@ export async function POST(req: NextRequest) {
       }
 
       const client = createOfficialNotionAdapter(ntn.token);
-      const page = await client.retrievePage(pageId);
-      const meta = extractPageMetadata(page, ntn.source.fieldMapping);
-      const converted = await convertNotionBlocksToMarkdown({
-        client,
-        rootBlockId: pageId,
-      });
-
-      let coverAssetId: string | null = null;
-      const warnings = [...converted.warnings];
-      if (meta.coverUrl) {
-        try {
-          const asset = await downloadAndSaveRemoteAsset({
-            url: meta.coverUrl,
-            sourceType: "notion_file",
-            sourceRef: `notion_cover:${pageId}`,
-          });
-          coverAssetId = asset.id;
-        } catch (coverErr) {
-          warnings.push({
-            code: "IMAGE_EXPIRED",
-            message: `Notion 封面图下载失败：${redactSecrets((coverErr as Error).message)}`,
-            location: "cover",
-            blocking: false,
-          });
-        }
+      const result = await importNotionDraft(ntn, client, pageId, rawInput, Boolean(body.fromDatabase));
+      if ("existingDraft" in result) {
+        return NextResponse.json({ error: "这个页面已经导入过。", ...result }, { status: 409 });
       }
-
-      const fromDatabase = Boolean(body.fromDatabase);
-      const draft = createDraft({
-        sourceType: fromDatabase ? "notion_db" : "notion_page",
-        sourceRef: {
-          notionSourceId: ntn.source.id,
-          pageId,
-          pageUrl: String(page.url ?? rawInput),
-          databaseId: fromDatabase ? ntn.source.databaseId : undefined,
-          dataSourceId: fromDatabase ? ntn.source.dataSourceId : undefined,
-          lastEditedTime: meta.lastEditedTime,
-          statusValueAtImport: meta.statusValue,
-          statusProperty: ntn.source.fieldMapping.statusProperty,
-          statusPropertyType: ntn.source.fieldMapping.statusPropertyType ?? "status",
-        },
-        title: meta.title,
-        author: meta.author,
-        digest: meta.digest,
-        coverAssetId,
-        markdown: converted.markdown,
-        warnings,
-      });
-
-      return NextResponse.json({ draft }, { status: 201 });
+      return NextResponse.json(result, { status: 201 });
     }
 
     return NextResponse.json({ error: `未知草稿操作: ${action}` }, { status: 400 });

@@ -9,6 +9,18 @@ import { redactSecrets, type SafeFetchOptions } from "./security";
 import type { DraftWarning, NotionFieldMapping } from "./types";
 
 export const NOTION_API_VERSION = "2026-03-11";
+export const NOTION_LIST_PAGE_SIZE = 10;
+
+/** Retry a transient transport failure once for the read-only list request. */
+export async function readNotionListWithRetry<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (err) {
+    if (!(err instanceof TypeError) || !/^fetch failed$/i.test(err.message)) throw err;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return await read();
+  }
+}
 
 export interface NotionRichText {
   plain_text?: string;
@@ -255,7 +267,7 @@ export function classifyNotionError(err: unknown): {
   ) {
     return {
       kind: "network",
-      message: `Notion 网络请求失败：${redactSecrets(raw)}`,
+      message: "Notion 网络请求失败，请检查网络连接后重试。",
     };
   }
   return {

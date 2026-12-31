@@ -1,5 +1,6 @@
 "use strict";
 
+const { win32 } = require("node:path");
 const startupName = "WechatNotionWorkbench";
 
 function fitWindow(screen, saved) {
@@ -31,7 +32,7 @@ function bindWindowPreferences(window, preferences, hideInTray, onError) {
   });
 }
 
-function createSystemActions({ app, shell, dataDir, enabled }) {
+function createSystemActions({ app, shell, dataDir, enabled, systemRoot = process.env.SystemRoot }) {
   const identity = { path: process.execPath, args: [] };
   function requireProduct() {
     if (!enabled) throw new Error("仅适用于 Windows 本机安装版。");
@@ -58,6 +59,13 @@ function createSystemActions({ app, shell, dataDir, enabled }) {
     async openUninstall() {
       requireProduct();
       await shell.openExternal("ms-settings:appsfeatures");
+    },
+    async openPrograms() {
+      requireProduct();
+      // Open the Windows list, never an uninstaller or a renderer-supplied command.
+      if (!systemRoot || !/^[a-z]:\\/i.test(systemRoot) || await shell.openPath(win32.join(systemRoot, "System32", "appwiz.cpl"))) {
+        throw new Error("无法打开“程序和功能”。");
+      }
     },
   };
 }

@@ -1,14 +1,13 @@
 "use client";
 
-import { NotebookPen, X, type LucideIcon } from "lucide-react";
+import { X, type LucideIcon } from "lucide-react";
 import { cloneElement, useEffect, useId, useRef, type ReactElement, type ReactNode, type RefObject } from "react";
+import { NotebookMark } from "./components/studio-art";
 
 export function StudioBrand() {
   return (
     <span className="studio-brand">
-      <span className="studio-brand-mark">
-        <NotebookPen aria-hidden="true" size={17} />
-      </span>
+      <NotebookMark />
       <span className="studio-brand-text">
         <span>公众号写作工作台</span>
       </span>

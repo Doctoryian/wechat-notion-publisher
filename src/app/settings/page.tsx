@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   ChevronDown,
   Database,
-  ExternalLink,
   Loader2,
   Palette,
   Pencil,
@@ -19,8 +18,11 @@ import {
   Trash2,
 } from "lucide-react";
 import { StudioShellHeader } from "../components/studio-shell";
-import { DesktopSettings } from "../components/desktop-controls";
-import { EmptyState, StudioDialog, StudioField } from "../workbench-ui";
+import { ConnectionGuide, CheckNotionSource, CreatorPreferencesCard, groupHelp, readSettingsGroup, SetupAddress, type SettingsGroup } from "../components/connection-guide";
+import { DEFAULT_CREATOR_PREFERENCES, type CreatorPreferences } from "@/lib/creator-preferences";
+import { preferredAccount, remember } from "@/lib/draft-library";
+import { DesktopSettings, DesktopUpdateNotice } from "../components/desktop-controls";
+import { StudioDialog, StudioField } from "../workbench-ui";
 import {
   AI_MODEL_GROUPS,
   AI_PRESET_REVIEW_DATE,
@@ -66,6 +68,7 @@ function formatCheckedTime(iso: string | null): string {
 }
 
 interface SettingsPayload {
+  creatorPreferences?: CreatorPreferences;
   wechatAccounts: WechatAccountPublic[];
   notionSources: NotionSourcePublic[];
   aiProviders: AiProviderPublic[];
@@ -97,6 +100,8 @@ function endpointOrigin(value: string) {
 
 export default function SettingsPage() {
   const [data, setData] = useState<SettingsPayload | null>(null);
+  const [group, setGroup] = useState<SettingsGroup>("wechat");
+  const [activeAccount, setActiveAccount] = useState("");
   const [loading, setLoading] = useState(true);
   const [loadingError, setLoadingError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -124,6 +129,7 @@ export default function SettingsPage() {
   const [aiModelId, setAiModelId] = useState<string>(initialPreset.defaultModelId);
   const [aiRoles, setAiRoles] = useState<string[]>(initialPreset.defaultTaskRoles);
   const [aiApiKey, setAiApiKey] = useState<string>("");
+  const [keyCleared, setKeyCleared] = useState(false);
   const [aiAdvancedOpen, setAiAdvancedOpen] = useState<boolean>(false);
 
   const selectedAiPreset = getAiPresetById(selectedAiPresetId);
@@ -132,7 +138,16 @@ export default function SettingsPage() {
   const domesticAiPresets = AI_PROVIDER_PRESETS.filter((p) => p.region === "domestic");
   const internationalAiPresets = AI_PROVIDER_PRESETS.filter((p) => p.region !== "domestic");
 
+  function clearUnsubmittedKey() {
+    if (!aiApiKey) return;
+    setAiApiKey("");
+    setKeyCleared(true);
+  }
+
   function selectAiPreset(preset: AiProviderPreset) {
+    if (preset.id !== selectedAiPresetId || preset.baseUrl !== aiBaseUrl || preset.kind !== aiKind) {
+      clearUnsubmittedKey();
+    }
     setSelectedAiPresetId(preset.id);
     setAiName(preset.id === "custom" ? "" : preset.name);
     setAiKind(preset.kind);
@@ -162,7 +177,25 @@ export default function SettingsPage() {
   const { wechatAccounts, notionSources, aiProviders, customThemes = [], hasLocalApiToken = false } = data ?? emptySettings;
   const formDisabled = saving || loading || !data;
   const desktopCredentialsOnly = data?.desktopCredentialsOnly === true;
+  const showDesktop = group === "desktop" || desktopCredentialsOnly;
   const desktopProduct = data?.desktopProduct === true;
+  const desktopAddress = desktopProduct || desktopCredentialsOnly;
+
+  useEffect(() => {
+    if (!data) return;
+    const read = () => setGroup(readSettingsGroup(Boolean(data.desktopProduct)));
+    read();
+    setActiveAccount(preferredAccount(data.wechatAccounts)?.id ?? "");
+    window.addEventListener("hashchange", read);
+    return () => window.removeEventListener("hashchange", read);
+  }, [data]);
+
+  function selectGroup(next: SettingsGroup) {
+    setGroup(next);
+    window.history.replaceState(window.history.state, "", "/settings#" + next);
+    window.scrollTo(0, 0);
+    setNotice(null);
+  }
 
   const bumpCheckEpoch = useCallback((accountId: string) => {
     const next = (checkEpochRef.current[accountId] ?? 0) + 1;
@@ -562,7 +595,7 @@ export default function SettingsPage() {
       text:
         stripped.length > 0
           ? `已保存自定义主题「${res.data.theme.name}」（安全清理：${stripped.join("；")}）。`
-          : `已保存自定义主题「${res.data.theme.name}」，可在工作台主题下拉框选用。`,
+          : `已保存自定义主题「${res.data.theme.name}」，可在写作页「主题」中选用。`,
     });
     await reload();
   }
@@ -608,19 +641,27 @@ export default function SettingsPage() {
       <main className="settings-main">
         <header className="settings-overview">
           <div>
-            <div className="studio-kicker">工作台设置</div>
             <h1 ref={headingRef} tabIndex={-1}>连接设置</h1>
-            <p>{desktopCredentialsOnly ? "在本机保存 AI 配置，离线预览不调用外部服务。" : "选择稿件从哪里来，以及要送到哪个公众号草稿箱。"}</p>
+            <p>{desktopCredentialsOnly ? "在本机保存 AI 配置，离线预览不调用外部服务。" : groupHelp[group]}</p>
           </div>
-          <span className="studio-badge"><ShieldCheck size={14} aria-hidden="true" /> 密钥写入本机 · 不在列表中回显</span>
+          {(desktopCredentialsOnly || group === "wechat" || group === "notion" || group === "ai") &&
+            <span className="studio-badge"><ShieldCheck size={14} aria-hidden="true" /> 密钥保存在本机 · 不在列表中回显</span>}
         </header>
-        <DesktopSettings />
+        {data && !desktopCredentialsOnly && <ConnectionGuide active={group} select={selectGroup}
+          product={desktopProduct} accounts={wechatAccounts} sources={notionSources} aiReady={aiProviders.some((p) => p.hasApiKey)} />}
+        {!showDesktop && <DesktopUpdateNotice openDetails={() => selectGroup("desktop")} />}
+        <div className="creator-settings-group" hidden={!showDesktop}>
+          <DesktopSettings />
+          {data && group === "desktop" && !desktopCredentialsOnly && <CreatorPreferencesCard initial={data.creatorPreferences ?? DEFAULT_CREATOR_PREFERENCES}
+            onSaved={(creatorPreferences) => setData((old) => old ? { ...old, creatorPreferences } : old)}
+            diagnosticCounts={{ wechat: wechatAccounts.length, notion: notionSources.length, ai: aiProviders.length }} />}
+        </div>
         <div className="space-y-2 mb-4">
-          <p className="studio-note"><ShieldCheck size={16} aria-hidden="true" />
+          {(desktopCredentialsOnly || group === "wechat") && <p className="studio-note"><ShieldCheck size={16} aria-hidden="true" />
             {desktopCredentialsOnly
               ? <span data-testid="desktop-ai-settings">API Key 由当前 Windows 用户的 DPAPI 加密。只显示是否已配置；本版不验证密钥，也不提交给模型、微信或 Notion。</span>
-              : <span>「凭据已保存」只表示本机已有凭据，不代表已验证平台权限；「草稿箱读取已验证」仅代表上次只读检测通过，建稿权限仍未实测。应用保存的密钥由 Windows DPAPI 保护；环境配置为只读。</span>}
-          </p>
+              : <span>「凭据已保存」不代表权限已验证。「草稿箱读取已验证」仅表示上次只读检测通过，建稿权限仍未实测。</span>}
+          </p>}
           {loading && <p className="studio-note" role="status"><Loader2 size={15} className="animate-spin" /> 正在读取本机连接…</p>}
           {loadingError && <div role="alert" className="studio-note items-center" data-tone="danger">
             <span>{loadingError}</span>
@@ -638,17 +679,16 @@ export default function SettingsPage() {
           )}
         </div>
 
-        {data && !desktopCredentialsOnly && <div className="settings-grid">
-          <section className="settings-card" aria-labelledby="wechat-title">
+        {data && !desktopCredentialsOnly && <div className="creator-connections">
+          <section hidden={group !== "wechat"} className="settings-card" aria-labelledby="wechat-title">
             <div className="settings-card-head">
               <span className="settings-card-icon"><Smartphone size={21} aria-hidden="true" /></span>
               <div>
                 <h2 id="wechat-title">微信公众号</h2>
-                <p>管理目标账号。保存配置不外连；只读检测不强刷令牌、不上传素材、不创建草稿。</p>
+                <p>{!wechatAccounts.length && "尚无公众号配置。"}保存不联网；检测只读，不上传、不建稿。</p>
               </div>
             </div>
             {data && <div className="settings-accounts">
-              {!wechatAccounts.length && <EmptyState icon={Smartphone} title="尚无公众号配置">添加后可在工作台选择目标账号。</EmptyState>}
               {wechatAccounts.map((account) => {
                 const check = account.draftReadCheck;
                 const isChecking = Boolean(checkingIds[account.id]);
@@ -682,6 +722,14 @@ export default function SettingsPage() {
                           <p>AppID：{account.appIdMasked} · 默认作者：{account.defaultAuthor || "未设置"}</p>
                         </div>
                         <div className="wx-account-actions">
+                          <button type="button" className="studio-button studio-button-small"
+                            disabled={formDisabled || activeAccount === account.id}
+                            onClick={() => {
+                              if (remember("wxpub_account", account.id)) {
+                                setActiveAccount(account.id);
+                                setNotice({ text: "当前窗口已切换目标公众号；未访问草稿箱。推稿时仍需确认账号。" });
+                              } else setNotice({ tone: "warn", text: "无法保存当前窗口的选择，请在写作页手动选择。" });
+                            }}>{activeAccount === account.id ? "当前目标" : "切换为目标"}</button>
                           <button
                             type="button"
                             className="studio-button studio-button-small"
@@ -766,6 +814,13 @@ export default function SettingsPage() {
                                 {check.checkedAt ? `（${formatCheckedTime(check.checkedAt)}）` : ""}
                               </div>
                               <div>{check.errorMessage}</div>
+                              <p>{check.errorCategory === "ip_whitelist"
+                                ? "核对本机公网出口 IP，在公众号开发设置中更新白名单后再点检测。"
+                                : check.errorCategory === "credentials" || check.errorCategory === "token_invalid"
+                                  ? "核对 AppID 与密钥是否属于同一账号。需要更换时使用上方「编辑/换凭据」。"
+                                  : check.errorCategory === "unauthorized"
+                                    ? "请管理员核对草稿箱读取权限。也可用编辑器的复制富文本手动转贴。"
+                                    : "检查网络和代理，确认可访问微信服务后再手动检测。"}</p>
                             </div>
                           </div>
                         )}
@@ -848,28 +903,22 @@ export default function SettingsPage() {
             </div>}
             <details className="wx-setup-guide" open={wechatAccounts.length === 0}>
               <summary>
-                <span>新手 3 步获取公众号 AppID / AppSecret 与权限说明</span>
+                <span>如何获取 AppID、AppSecret 和配置白名单？</span>
                 <ChevronDown size={15} aria-hidden="true" />
               </summary>
               <ol className="wx-setup-steps">
                 <li>
-                  登录{" "}
-                  <a href="https://mp.weixin.qq.com/" target="_blank" rel="noreferrer">
-                    微信公众平台 (mp.weixin.qq.com)
-                  </a>
-                  ，在左侧菜单打开「设置与开发 → 开发接口管理（或基本配置）」。
+                  <SetupAddress desktop={desktopAddress} href="https://mp.weixin.qq.com/" label="微信公众平台" />
+                  ，登录后找到「设置与开发」中的开发接口管理或基本配置。
                 </li>
                 <li>
-                  复制 <strong>开发者 ID (AppID)</strong>（<code>wx</code> 开头 18 位）与{" "}
-                  <strong>开发者密码 (AppSecret)</strong>（需管理员扫码查看），填入下方表单保存到本机 DPAPI（保存不发网络请求）。
+                  将开发者 ID（AppID）和开发者密码（AppSecret）填入下方表单，保存在本机。
                 </li>
                 <li>
-                  在同一页面「IP 白名单」中手工添加当前公网出口 IP，然后点击账号右侧「检测草稿箱读取」验证连通（不强刷令牌、不上传素材、不创建草稿）。
+                  添加当前公网出口 IP 到白名单，再点「检测草稿箱读取」。
                 </li>
               </ol>
-              <p className="studio-muted text-xs mt-2">
-                如暂不想配置接口，也可直接本地写稿并用「复制富文本」粘贴进微信后台。实际能力以账号权限和白名单为准；环境账号（<code>env_default</code>）为只读展示，修改 <code>.env</code> 需重启本机服务。
-              </p>
+              {!desktopProduct && <p className="studio-muted text-xs mt-2">环境账号只读，修改环境配置后需重启本机服务。</p>}
             </details>
             <form className="settings-form" onSubmit={(event) => void saveSettings(event, "wechat")}>
               <fieldset disabled={formDisabled}>
@@ -896,13 +945,14 @@ export default function SettingsPage() {
             </form>
           </section>
 
-          <section className="settings-card" aria-labelledby="notion-title">
+          <section hidden={group !== "notion"} className="settings-card" aria-labelledby="notion-title">
             <div className="settings-card-head">
               <span className="settings-card-icon"><Database size={21} aria-hidden="true" /></span>
-              <div><h2 id="notion-title">Notion 来源</h2><p>导入已授权的文章。不配置也可以直接本地写稿。</p></div>
+              <div><h2 id="notion-title">Notion 来源</h2>
+                <p>{!notionSources.length && "尚无 Notion 来源。"}默认关闭回写，保存后可先检测读取。</p>
+              </div>
             </div>
             {data && <div className="settings-accounts">
-              {!notionSources.length && <EmptyState icon={Database} title="尚无 Notion 来源">不配置也可以本地写稿。</EmptyState>}
               {notionSources.map((source) => (
                 <article className="settings-row" key={source.id}>
                   <div className="min-w-0">
@@ -913,28 +963,26 @@ export default function SettingsPage() {
                       <span className="studio-badge">{source.writebackEnabled ? `回写至「${source.targetStatusValue}」` : "不回写状态"}</span>
                     </div>
                   </div>
+                  <CheckNotionSource key={source.id + source.updatedAt} source={source} />
                   {removeButton({ action: "delete_notion", id: source.id, name: source.name })}
                 </article>
               ))}
             </div>}
             <details className="wx-setup-guide" open={notionSources.length === 0}>
               <summary>
-                <span>新手 3 步连接 Notion 数据库（直接贴链接即可）</span>
+                <span>如何创建只读连接并授权数据库？</span>
                 <ChevronDown size={15} aria-hidden="true" />
               </summary>
               <ol className="wx-setup-steps">
                 <li>
-                  打开{" "}
-                  <a href="https://www.notion.so/profile/integrations" target="_blank" rel="noreferrer">
-                    Notion 集成管理页
-                  </a>
-                  ，点「New integration（新建集成）」→ 复制 <code>ntn_...</code> 密钥。
+                  <SetupAddress desktop={desktopAddress} href="https://www.notion.so/profile/integrations" label="Notion 集成管理页" />
+                  ，创建专用连接，只开启读取内容，复制 Integration Token。
                 </li>
                 <li>
-                  打开你的 Notion 文章数据库页面 → 点右上角 <strong>··· → Connections（连接）</strong> → 勾选刚才创建的集成（否则会提示无权限）。
+                  在目标数据库的「··· → 连接」里添加该连接。只授权需要导入的数据库。
                 </li>
                 <li>
-                  点数据库右上角「复制链接」，直接粘贴到下方「数据库链接或 ID」即可，本机自动提取 ID，无需手找 Data Source ID。
+                  复制数据库链接，和密钥一起填入下方表单。保存后点「检测读取」，通过后点「去导入」。
                 </li>
               </ol>
             </details>
@@ -990,7 +1038,7 @@ export default function SettingsPage() {
                   </div>
                 </details>
                 <div className="settings-form-foot">
-                  <span className="studio-muted text-xs">保存配置不发网络请求；仅导入文章时读取</span>
+                  <span className="studio-muted text-xs">保存不联网；点击检测、拉取列表或导入时才读取</span>
                   <button className="studio-button studio-button-primary" type="submit"><Plus size={16} aria-hidden="true" /> 添加 Notion 来源</button>
                 </div>
               </fieldset>
@@ -998,7 +1046,7 @@ export default function SettingsPage() {
           </section>
         </div>}
 
-        <details className="settings-card settings-advanced" open>
+        <details hidden={!desktopCredentialsOnly && group !== "ai"} className="settings-card settings-advanced" open>
           <summary>
             <span className="settings-card-icon"><Sparkles size={20} aria-hidden="true" /></span>
             <div className="flex-1">
@@ -1095,9 +1143,8 @@ export default function SettingsPage() {
 
               <p className="studio-muted text-xs">
                 预设按官方 API 目录核对于 {AI_PRESET_REVIEW_DATE}；不会替换已保存配置。
-                {selectedAiPreset.modelDocsUrl && (
-                  <> <a href={selectedAiPreset.modelDocsUrl} target="_blank" rel="noreferrer" className="settings-guide-link">查看官方模型目录</a></>
-                )}
+                {data && selectedAiPreset.modelDocsUrl && <> <SetupAddress key={selectedAiPreset.modelDocsUrl}
+                  desktop={desktopAddress} href={selectedAiPreset.modelDocsUrl} label="官方模型目录" /></>}
               </p>
 
               <div className="settings-fields">
@@ -1114,20 +1161,17 @@ export default function SettingsPage() {
                       required
                       autoComplete="new-password"
                       value={aiApiKey}
-                      onChange={(e) => setAiApiKey(e.target.value)}
+                      onChange={(e) => { setAiApiKey(e.target.value); setKeyCleared(false); }}
                       placeholder={selectedAiPreset.keyPlaceholder}
                     />
                   </StudioField>
-                  {!desktopCredentialsOnly && selectedAiPreset.keyConsoleUrl && (
-                    <a
-                      href={selectedAiPreset.keyConsoleUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="settings-guide-link inline-flex items-center gap-1 text-xs mt-1"
-                    >
-                      打开 {selectedAiPreset.name} 控制台获取 API Key
-                      <ExternalLink size={11} aria-hidden="true" />
-                    </a>
+                  {keyCleared && <p className="studio-muted text-xs mt-1" role="status">
+                    接口已切换，未保存的密钥已清空。请填写对应的 API Key。
+                  </p>}
+                  {data && !desktopCredentialsOnly && selectedAiPreset.keyConsoleUrl && (
+                    <div className="text-xs mt-1"><SetupAddress key={selectedAiPreset.keyConsoleUrl}
+                      href={selectedAiPreset.keyConsoleUrl} desktop={desktopAddress}
+                      label={`${selectedAiPreset.name} 控制台`} /></div>
                   )}
                 </div>
 
@@ -1230,9 +1274,10 @@ export default function SettingsPage() {
                         className="studio-control"
                         name="kind"
                         value={aiKind}
-                        onChange={(e) =>
-                          setAiKind(e.target.value === "gemini" ? "gemini" : "openai_compatible")
-                        }
+                        onChange={(e) => {
+                          clearUnsubmittedKey();
+                          setAiKind(e.target.value === "gemini" ? "gemini" : "openai_compatible");
+                        }}
                       >
                         <option value="openai_compatible">OpenAI 兼容协议</option>
                         <option value="gemini">Google Gemini 原生协议</option>
@@ -1243,7 +1288,10 @@ export default function SettingsPage() {
                         className="studio-control"
                         name="baseUrl"
                         value={aiBaseUrl}
-                        onChange={(e) => setAiBaseUrl(e.target.value)}
+                        onChange={(e) => {
+                          clearUnsubmittedKey();
+                          setAiBaseUrl(e.target.value);
+                        }}
                         placeholder="https://api.deepseek.com/v1"
                       />
                     </StudioField>
@@ -1274,7 +1322,7 @@ export default function SettingsPage() {
         </details>
 
         {data && !desktopCredentialsOnly && <>
-        <details className="settings-card settings-advanced">
+        <details hidden={group !== "themes"} className="settings-card settings-advanced" open>
           <summary>
             <span className="settings-card-icon"><Palette size={20} aria-hidden="true" /></span>
             <div className="flex-1">
@@ -1367,7 +1415,7 @@ export default function SettingsPage() {
           </form>
         </details>
 
-        {!desktopProduct && <details className="settings-card settings-advanced">
+        {!desktopProduct && <details hidden={group !== "scripts"} className="settings-card settings-advanced" open>
           <summary>
             <span className="settings-card-icon"><Terminal size={20} aria-hidden="true" /></span>
             <div className="flex-1">

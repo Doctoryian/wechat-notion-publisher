@@ -71,12 +71,16 @@ test("only explicit product actions change login startup and open fixed system d
     openExternal: async (value) => { opened.push(value); },
   };
   const dataDir = "C:\\synthetic\\data";
-  const options = { app, shell, dataDir };
+  const options = { app, shell, dataDir, systemRoot: "C:\\Windows" };
   const offline = createSystemActions({ ...options, enabled: false });
   assert.equal(offline.loginState(), "unavailable");
   assert.throws(() => offline.setLogin(true));
   await assert.rejects(offline.openData());
   await assert.rejects(offline.openUninstall());
+  await assert.rejects(offline.openPrograms(), /本机安装版/);
+  const invalidRoot = createSystemActions({ ...options, enabled: true, systemRoot: "\\\\remote\\share" });
+  await assert.rejects(invalidRoot.openPrograms(), /无法打开/);
+  assert.deepEqual(opened, []);
   const product = createSystemActions({ ...options, enabled: true });
   assert.equal(product.loginState(), "off");
   assert.throws(() => product.setLogin("1"));
@@ -92,9 +96,11 @@ test("only explicit product actions change login startup and open fixed system d
   assert.equal(product.loginState(), "off");
   await product.openData("not-allowed");
   await product.openUninstall("not-allowed");
-  assert.deepEqual(opened, [dataDir, "ms-settings:appsfeatures"]);
+  await product.openPrograms("not-allowed");
+  assert.deepEqual(opened, [dataDir, "ms-settings:appsfeatures", "C:\\Windows\\System32\\appwiz.cpl"]);
   shell.openPath = async () => "private path error";
   await assert.rejects(product.openData(), /数据目录/);
+  await assert.rejects(product.openPrograms(), /^Error: 无法打开“程序和功能”。$/);
   app.setLoginItemSettings = () => {};
   assert.throws(() => product.setLogin(true), /登录启动/);
 });

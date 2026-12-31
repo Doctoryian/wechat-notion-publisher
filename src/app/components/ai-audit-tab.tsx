@@ -36,8 +36,140 @@ const SEVERITY_META: Record<
   info: { label: "轻度提示", tone: undefined },
 };
 
+/** One source for the tab count, the rule list, and the no-model tools. */
+export function useLocalArticleIssues({ title, digest, activeMode, markdown }: LocalDraft) {
+  const body = activeMode === "html" ? "" : markdown;
+  return useMemo(() => runLocalComplianceAudit({ title, digest, markdown: body }), [title, digest, body]);
+}
+
+type LocalAuditProps = {
+  activeDraft: LocalDraft;
+  onJumpToMarkdownLine: (line: number, column: number, length: number) => void;
+};
+
+export function LocalArticleAudit(props: LocalAuditProps) {
+  const localIssues = useLocalArticleIssues(props.activeDraft);
+  return <LocalIssueList {...props} localIssues={localIssues} />;
+}
+
+function LocalIssueList({ activeDraft, localIssues, onJumpToMarkdownLine }: LocalAuditProps & {
+  localIssues: ComplianceIssue[];
+}) {
+  const [limit, setLimit] = useState(12);
+  const isHtml = activeDraft.activeMode === "html";
+
+  const counts = useMemo(() => {
+    let high = 0;
+    let optimize = 0;
+    let aiCliche = 0;
+    for (const item of localIssues) {
+      if (item.severity === "high") high += 1;
+      else optimize += 1;
+      if (item.category === "ai_cliche") aiCliche += 1;
+    }
+    return { high, optimize, aiCliche };
+  }, [localIssues]);
+
+  return (
+    <div className="wb-list-surface space-y-2.5" data-testid="local-article-audit">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="inline-flex items-center gap-1.5 text-xs font-bold">
+          <ShieldCheck size={14} aria-hidden="true" />
+          本地即时体检
+        </h3>
+        <span className="studio-badge" data-tone={localIssues.length === 0 ? "success" : undefined}>
+          共 {localIssues.length} 项
+        </span>
+      </div>
+
+      <p className="studio-muted text-xs">
+        {isHtml ? "HTML 精修模式只检查标题和摘要。正文的公众号兼容问题请在源码上方查看。"
+          : "在本机检查标题、摘要和正文，不上传内容，不自动改稿。"}
+      </p>
+      <div className="grid grid-cols-3 gap-1.5 text-center" data-testid="ai-audit-summary">
+        <div className="ai-audit-stat">
+          <strong className={counts.high > 0 ? "text-red-700" : "text-slate-700"}>
+            {counts.high}
+          </strong>
+          <span>高风险</span>
+        </div>
+        <div className="ai-audit-stat">
+          <strong className={counts.optimize > 0 ? "text-amber-700" : "text-slate-700"}>
+            {counts.optimize}
+          </strong>
+          <span>建议优化</span>
+        </div>
+        <div className="ai-audit-stat">
+          <strong className={counts.aiCliche > 0 ? "text-emerald-700" : "text-slate-700"}>
+            {counts.aiCliche}
+          </strong>
+          <span>AI 腔</span>
+        </div>
+      </div>
+
+      {localIssues.length === 0 ? (
+        <div className="studio-note" data-tone="success">
+          <CheckCircle2 size={15} aria-hidden="true" />
+          <span className="text-xs">
+            {isHtml ? "标题和摘要未命中本地规则。" : "未命中本地规则。请自行核对事实及引用。"}
+          </span>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {localIssues.slice(0, limit).map((issue) => {
+            const sev = SEVERITY_META[issue.severity];
+            return (
+              <div
+                key={issue.id}
+                className="ai-audit-card"
+                data-testid="ai-audit-local-issue"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="studio-badge" data-tone={sev.tone}>
+                      {sev.label}
+                    </span>
+                    <span className="studio-badge">{CATEGORY_LABEL[issue.category]}</span>
+                  </div>
+                  {issue.line > 0 && (
+                    <button
+                      type="button"
+                      className="studio-button studio-button-small"
+                      data-testid="ai-audit-jump-btn"
+                      onClick={() =>
+                        onJumpToMarkdownLine(
+                          issue.line,
+                          issue.column || 1,
+                          Math.max(1, issue.length || 1)
+                        )
+                      }
+                    >
+                      <Crosshair size={12} aria-hidden="true" /> 定位到第 {issue.line} 行
+                    </button>
+                  )}
+                </div>
+                <p className="text-xs font-medium text-slate-800 break-words">{issue.message}</p>
+                {issue.matchedText && (
+                  <code className="ai-audit-excerpt">{issue.matchedText}</code>
+                )}
+                <p className="text-[11px] studio-muted break-words">{issue.suggestion}</p>
+              </div>
+            );
+          })}
+          {limit < localIssues.length && (
+            <button type="button" className="studio-button studio-button-small" onClick={() => setLimit(limit + 12)}>
+              显示更多（剩余 {localIssues.length - limit} 项）
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AiAuditTab({
   activeDraft,
+  localIssues,
   dirty,
   selectedProvider,
   selectedPersonaId,
@@ -46,6 +178,7 @@ export function AiAuditTab({
   onStatusBanner,
 }: {
   activeDraft: LocalDraft;
+  localIssues: ComplianceIssue[];
   dirty: boolean;
   selectedProvider?: AiProviderPublic;
   selectedPersonaId: string;
@@ -62,47 +195,24 @@ export function AiAuditTab({
     modelId: string;
   } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const auditDraftId = useRef<string | null>(activeDraft.id);
 
   useEffect(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
+    auditDraftId.current = activeDraft.id;
     setRunningAi(false);
     setAiError("");
     setAiResult(null);
-  }, [activeDraft.id]);
-
-  useEffect(() => {
     return () => {
+      auditDraftId.current = null;
       abortRef.current?.abort();
+      abortRef.current = null;
     };
-  }, []);
-
-  const localIssues = useMemo(
-    () =>
-      runLocalComplianceAudit({
-        title: activeDraft.title,
-        digest: activeDraft.digest,
-        markdown: activeDraft.markdown,
-      }),
-    [activeDraft.title, activeDraft.digest, activeDraft.markdown]
-  );
-
-  const counts = useMemo(() => {
-    let high = 0;
-    let optimize = 0;
-    let aiCliche = 0;
-    for (const item of localIssues) {
-      if (item.severity === "high") high += 1;
-      else optimize += 1;
-      if (item.category === "ai_cliche") aiCliche += 1;
-    }
-    return { high, optimize, aiCliche };
-  }, [localIssues]);
+  }, [activeDraft.id]);
 
   async function handleRunAiDeepAudit() {
     if (runningAi || !selectedProvider?.hasApiKey) return;
     const draft = dirty ? await onEnsureSavedForAi() : activeDraft;
-    if (!draft) return;
+    if (!draft || auditDraftId.current !== draft.id || abortRef.current) return;
 
     setRunningAi(true);
     setAiError("");
@@ -125,6 +235,7 @@ export function AiAuditTab({
           personaId: selectedPersonaId || undefined,
         }),
       });
+      if (abortRef.current !== controller) return;
       if (!res.ok) {
         setAiError(res.data.error ?? "AI 语义深审失败。");
         return;
@@ -140,104 +251,23 @@ export function AiAuditTab({
         text: `AI 语义深审完成，共返回 ${(res.data.aiIssues ?? []).length} 条深度建议。`,
       });
     } catch (e) {
+      if (abortRef.current !== controller) return;
       if ((e as Error).name === "AbortError") {
         setAiError("已取消本次 AI 语义深审。");
       } else {
         setAiError((e as Error).message || "AI 语义深审失败。");
       }
     } finally {
-      abortRef.current = null;
-      setRunningAi(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setRunningAi(false);
+      }
     }
   }
 
   return (
     <div className="space-y-3" data-testid="ai-audit-tab">
-      {/* Stage 1: Automatic zero-network local rule audit */}
-      <div className="wb-list-surface space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="inline-flex items-center gap-1.5 text-xs font-bold">
-            <ShieldCheck size={14} aria-hidden="true" />
-            本地即时体检（零联网）
-          </h3>
-          <span className="studio-badge" data-tone={localIssues.length === 0 ? "success" : undefined}>
-            共 {localIssues.length} 项
-          </span>
-        </div>
-
-        <div className="grid grid-cols-3 gap-1.5 text-center" data-testid="ai-audit-summary">
-          <div className="ai-audit-stat">
-            <strong className={counts.high > 0 ? "text-red-700" : "text-slate-700"}>
-              {counts.high}
-            </strong>
-            <span>高风险</span>
-          </div>
-          <div className="ai-audit-stat">
-            <strong className={counts.optimize > 0 ? "text-amber-700" : "text-slate-700"}>
-              {counts.optimize}
-            </strong>
-            <span>建议优化</span>
-          </div>
-          <div className="ai-audit-stat">
-            <strong className={counts.aiCliche > 0 ? "text-emerald-700" : "text-slate-700"}>
-              {counts.aiCliche}
-            </strong>
-            <span>AI 腔</span>
-          </div>
-        </div>
-
-        {localIssues.length === 0 ? (
-          <div className="studio-note" data-tone="success">
-            <CheckCircle2 size={15} aria-hidden="true" />
-            <span className="text-xs">
-              未检出常见微信诱导词、广告法极限词、AI 模板腔或超长整块段落。
-            </span>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {localIssues.map((issue) => {
-              const sev = SEVERITY_META[issue.severity];
-              return (
-                <div
-                  key={issue.id}
-                  className="ai-audit-card"
-                  data-testid="ai-audit-local-issue"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span className="studio-badge" data-tone={sev.tone}>
-                        {sev.label}
-                      </span>
-                      <span className="studio-badge">{CATEGORY_LABEL[issue.category]}</span>
-                    </div>
-                    {issue.line > 0 && (
-                      <button
-                        type="button"
-                        className="studio-button studio-button-small"
-                        data-testid="ai-audit-jump-btn"
-                        onClick={() =>
-                          onJumpToMarkdownLine(
-                            issue.line,
-                            issue.column || 1,
-                            Math.max(1, issue.length || 1)
-                          )
-                        }
-                      >
-                        <Crosshair size={12} aria-hidden="true" /> 定位到第 {issue.line} 行
-                      </button>
-                    )}
-                  </div>
-                  <p className="text-xs font-medium text-slate-800 break-words">{issue.message}</p>
-                  {issue.matchedText && (
-                    <code className="ai-audit-excerpt">{issue.matchedText}</code>
-                  )}
-                  <p className="text-[11px] studio-muted break-words">{issue.suggestion}</p>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      <LocalIssueList key={activeDraft.id} activeDraft={activeDraft} localIssues={localIssues} onJumpToMarkdownLine={onJumpToMarkdownLine} />
 
       {/* Stage 2: Optional manual AI deep semantic review */}
       <div className="wb-list-surface space-y-2.5">

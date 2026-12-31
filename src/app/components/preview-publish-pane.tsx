@@ -181,7 +181,7 @@ export function PublishCheckPanel({
               <>
                 {" "}
                 ·{" "}
-                <Link className="underline" href="/settings" onNavigate={onNavigateSettings}>
+                <Link className="underline" href="/settings#wechat" onNavigate={onNavigateSettings}>
                   前往设置
                 </Link>
               </>

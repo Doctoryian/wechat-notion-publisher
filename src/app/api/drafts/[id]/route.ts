@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { deleteDraft, getDraft, updateDraftWithRevision } from "@/lib/db";
+import { LibraryConflict, manageDrafts } from "@/lib/draft-management";
+import { getDraft, updateDraftWithRevision } from "@/lib/db";
 import { redactSecrets, validateLocalRequest } from "@/lib/security";
 import type { EditMode, ThemeId } from "@/lib/types";
 
@@ -109,6 +110,13 @@ export async function DELETE(
   const err = validateLocalRequest(req, true);
   if (err) return err;
   const { id } = await context.params;
-  const ok = deleteDraft(id);
-  return NextResponse.json({ ok });
+  const draft = getDraft(id);
+  if (!draft) return NextResponse.json({ ok: false });
+  try {
+    manageDrafts({ operation: "trash", items: [{ id, revision: draft.revision }] });
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    return NextResponse.json({ error: redactSecrets((error as Error).message) },
+      { status: error instanceof LibraryConflict ? 409 : 400 });
+  }
 }

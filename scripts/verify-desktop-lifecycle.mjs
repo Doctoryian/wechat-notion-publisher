@@ -10,13 +10,9 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const input = "C:\\WorkbenchInput", output = "C:\\WorkbenchResults";
-if (process.platform !== "win32" || os.userInfo().username !== "WDAGUtilityAccount" ||
-    import.meta.dirname !== input || process.execPath !== path.join(input, "node.exe") ||
-    process.env.USERPROFILE !== "C:\\Users\\WDAGUtilityAccount" || fs.readdirSync(output).length) {
-  throw new Error("Fresh offline Windows Sandbox required; no installation attempted.");
-}
-const local = path.join(process.env.USERPROFILE, "AppData", "Local");
-const roaming = path.join(process.env.USERPROFILE, "AppData", "Roaming");
+const guestProfile = "C:\\Users\\WDAGUtilityAccount";
+const local = path.join(guestProfile, "AppData", "Local");
+const roaming = path.join(guestProfile, "AppData", "Roaming");
 const folder = "wechat-notion-workbench", product = "WechatNotionWorkbench";
 const standard = path.join(local, "Programs", folder), custom = path.join(local, "中文 安装位置", folder);
 const data = path.join(local, product, "data"), vault = path.join(data, "secrets.vault.json");
@@ -27,6 +23,55 @@ const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex").toUpperCase();
 const sha = (file) => hash(fs.readFileSync(file));
 const checks = [];
+const cache = [];
+const uninstallName = `Uninstall ${product}.exe`;
+
+// These read-only helpers also run against disposable fixtures in the host-side unit tests.
+export function inspectCache(directory, hashes) {
+  const file = path.join(directory, "installer.exe");
+  if (!fs.existsSync(directory)) return { present: false };
+  assert.ok(fs.lstatSync(directory).isDirectory(), "Unexpected installer cache directory");
+  if (!fs.existsSync(file)) return { present: false };
+  const stat = fs.lstatSync(file);
+  assert.ok(stat.isFile(), "Unexpected installer cache entry");
+  const digest = sha(file);
+  const source = ["previous.exe", "candidate.exe"].find(name => hashes[name] === digest) ?? "unknown";
+  return { present: true, bytes: stat.size, source, sha256: digest };
+}
+
+export function verifyInstalledFiles(dir, inventory) {
+  assert.ok(fs.lstatSync(dir).isDirectory());
+  const outstanding = new Set(Object.keys(inventory));
+  assert.ok(outstanding.size > 0);
+  for (const item of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (item.isDirectory()) continue;
+    assert.ok(item.isFile(), "Unexpected link in installed application");
+    const file = path.join(item.parentPath, item.name);
+    const name = path.relative(dir, file).replaceAll("\\", "/");
+    if (name === uninstallName) continue; // NSIS supplies this outside the app archive.
+    assert.ok(outstanding.delete(name), `Unexpected installed file: ${name}`);
+    assert.equal(sha(file), inventory[name], `Installed bytes differ: ${name}`);
+  }
+  assert.equal(outstanding.size, 0, "Incomplete installed application");
+}
+
+// Only a completed file in the *new* extractor proves that the preflight and old uninstall are over.
+export function extractedCandidateFile(temp, inventory) {
+  for (const plugin of fs.readdirSync(temp, { withFileTypes: true })) {
+    if (!plugin.isDirectory()) continue;
+    const extracted = path.join(temp, plugin.name, "7z-out");
+    if (!fs.existsSync(extracted) || !fs.lstatSync(extracted).isDirectory()) continue;
+    for (const item of fs.readdirSync(extracted, { recursive: true, withFileTypes: true })) {
+      if (!item.isFile()) continue;
+      const file = path.join(item.parentPath, item.name);
+      const name = path.relative(extracted, file).replaceAll("\\", "/");
+      if (!Object.hasOwn(inventory, name)) continue;
+      const { size } = fs.statSync(file);
+      if (size > 0 && size <= 8 * 1024 * 1024 && sha(file) === inventory[name]) return name;
+    }
+  }
+  return null;
+}
 let phase = "guest-isolation";
 function step(label) {
   phase = label;
@@ -42,7 +87,7 @@ function ps(script, env = {}) {
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 90000,
       env: { ...process.env, ...env } }).trim();
 }
-function registered(directory, version, checkIdentity = false) {
+function registered(directory, version, checkIdentity = false, desktop = true) {
   ps([
     "$entries=@(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' |",
     "Where-Object { $_.DisplayName -like 'Wechat Notion Workbench*' });",
@@ -52,34 +97,91 @@ function registered(directory, version, checkIdentity = false) {
     "if($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $env:EXPECT_VERSION){throw 'version'};",
     "$key=Get-ItemProperty ('HKCU:\\Software\\'+$entries[0].PSChildName);",
     "if($key.InstallLocation -ne $env:EXPECT_DIR){throw 'wrong installed folder'};",
+    "if($env:CHECK_IDENTITY -and $key.WorkbenchDesktopLink -cne $env:EXPECT_DESKTOP){throw 'wrong desktop ownership'};",
     "$exe=Join-Path $env:EXPECT_DIR 'WechatNotionWorkbench.exe';",
     "$shell=New-Object -ComObject WScript.Shell;",
     "foreach($where in 'DesktopDirectory','Programs'){",
     "$file=Join-Path ([Environment]::GetFolderPath($where)) ($key.ShortcutName+'.lnk');",
+    "if($where -eq 'DesktopDirectory' -and $env:EXPECT_DESKTOP -eq '0'){if(Test-Path -LiteralPath $file){throw 'unexpected desktop shortcut'};continue};",
     "if(!(Test-Path -LiteralPath $file -PathType Leaf)){throw 'missing shortcut'};",
     "if($env:CHECK_IDENTITY){$link=$shell.CreateShortcut($file);",
     "if($link.TargetPath -ne $exe -or ($link.IconLocation -replace ', *0$',',0') -ne ($exe+',0')){throw 'shortcut target or icon'}}};",
     "if($env:CHECK_IDENTITY){$info=[Diagnostics.FileVersionInfo]::GetVersionInfo($exe);",
-    "if($entries[0].DisplayName -cne 'Wechat Notion Workbench' -or $entries[0].DisplayIcon -ne ($exe+',0') -or",
-    "$info.ProductName -cne $entries[0].DisplayName -or $info.FileDescription -cne $info.ProductName -or",
+    "if($entries[0].DisplayName -cne 'Wechat Notion Workbench · 公众号写作工作台' -or $entries[0].DisplayIcon -ne ($exe+',0') -or",
+    "$info.ProductName -cne 'Wechat Notion Workbench' -or $info.FileDescription -cne $info.ProductName -or",
     "$info.FileVersion -cne $env:EXPECT_VERSION -or $info.ProductVersion -cne ($env:EXPECT_VERSION+'.0')){throw 'installed identity'}}",
-  ].join(" "), { EXPECT_DIR: directory, EXPECT_VERSION: version, CHECK_IDENTITY: checkIdentity ? "1" : "" });
+  ].join(" "), { EXPECT_DIR: directory, EXPECT_VERSION: version, CHECK_IDENTITY: checkIdentity ? "1" : "",
+    EXPECT_DESKTOP: desktop ? "1" : "0" });
 }
-function install(file, destination, expected = 0) {
+function install(file, destination, expected = 0, desktop = true) {
   // NSIS requires /D last, without even an enclosing pair of quotes.
-  const args = destination ? ["/S", "/D=" + destination] : ["/S"];
+  const args = ["/S"];
+  if (!desktop) args.push("--no-desktop-shortcut");
+  if (destination) args.push("/D=" + destination);
   const run = spawnSync(file, args, { cwd: local, windowsVerbatimArguments: Boolean(destination),
     windowsHide: true, stdio: "ignore", timeout: 180000 });
   assert.ifError(run.error);
   assert.equal(run.status, expected);
 }
 async function uninstall(directory) {
-  install(path.join(directory, "Uninstall " + product + ".exe"));
+  install(path.join(directory, uninstallName));
   // The initial uninstaller hands off to a temporary process and may return early.
   for (let i = 0; i < 300 && fs.existsSync(directory); i++) await delay(250);
   assert.ok(!fs.existsSync(directory));
   ps("for($i=0;$i -lt 100;$i++){if(!(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object { $_.DisplayName -like 'Wechat Notion Workbench*' })){exit 0};Start-Sleep -Milliseconds 100};throw 'uninstall did not finish'");
   registered("", "");
+}
+
+async function interruptUpgrade(inventory) {
+  // A private TEMP and a direct child handle limit the fault to this disposable guest's installer.
+  const temp = fs.mkdtempSync(path.join(local, "wx-interrupt-"));
+  const exe = path.join(standard, `${product}.exe`);
+  assert.ok(fs.existsSync(exe));
+  const child = spawn(setup, ["/S"], { cwd: local, stdio: "ignore", windowsHide: true,
+    env: { ...process.env, TEMP: temp, TMP: temp } });
+  await once(child, "spawn");
+  const closed = once(child, "close");
+  const until = Date.now() + 180000;
+  let observed;
+  try {
+    while (child.exitCode === null && child.signalCode === null && Date.now() < until) {
+      if (!fs.existsSync(exe)) {
+        try { observed = extractedCandidateFile(temp, inventory); }
+        catch (error) {
+          // The plugin can still be creating, writing, or closing an entry.
+          if (!["ENOENT", "EBUSY", "EACCES"].includes(error.code)) throw error;
+        }
+        if (observed) break;
+      }
+      await delay(25);
+    }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) assert.ok(child.kill(), "Could not interrupt owned installer");
+  }
+  const [code, signal] = await Promise.race([closed, delay(15000, [], { ref: false })]);
+  assert.ok(observed && (signal || (Number.isInteger(code) && code !== 0)), "No proven mid-extraction interruption");
+  assert.ok(!fs.existsSync(exe));
+  if (fs.existsSync(standard)) {
+    assert.ok(fs.lstatSync(standard).isDirectory());
+    assert.deepEqual(fs.readdirSync(standard), [], "Partial install: do not delete or overwrite remnants");
+  }
+  ps("if(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object { $_.DisplayName -like 'Wechat Notion Workbench*' }){throw 'registration after interruption'}");
+  return observed;
+}
+
+async function launchAndClose(directory, exerciseBusyGuard = false) {
+  const app = spawn(path.join(directory, `${product}.exe`), [], { cwd: directory, stdio: "ignore" });
+  await once(app, "spawn");
+  const appExit = once(app, "close");
+  const env = { TEST_PID: String(app.pid) };
+  try {
+    ps("for($i=0;$i -lt 100;$i++){if((Get-Process -Id $env:TEST_PID).MainWindowHandle -ne 0){exit 0};Start-Sleep -Milliseconds 500};throw 'no window'", env);
+    if (exerciseBusyGuard) install(setup, null, 2);
+    ps("if(!(Get-Process -Id $env:TEST_PID).CloseMainWindow()){throw 'close rejected'}", env);
+    assert.equal((await Promise.race([appExit, delay(30000, [], { ref: false })]))[0], 0);
+  } finally {
+    if (app.exitCode === null && app.signalCode === null) app.kill();
+  }
 }
 
 // Use the installed production service, not a DB mock. No real account is configured.
@@ -163,21 +265,35 @@ async function main() {
   assert.ok(![data, preferences, standard, custom].some((file) => fs.existsSync(file)));
   registered("", "");
   const contract = read(path.join(input, "contract.json"));
-  for (const name of ["previous.exe", "candidate.exe", "node.exe", "lifecycle.mjs", "fixture.png"]) {
+  for (const name of ["previous.exe", "candidate.exe", "node.exe", "lifecycle.mjs", "fixture.png", "inventory.json"]) {
     assert.equal(sha(path.join(input, name)), contract.hashes[name]);
   }
-  const current = (dir) => {
-    registered(dir, contract.version, true);
+  const inventory = read(path.join(input, "inventory.json"));
+  const cacheDir = path.join(local, `${folder}-updater`);
+  const cacheFile = path.join(cacheDir, "installer.exe");
+  const neighbor = path.join(cacheDir, "keep.txt");
+  const legacy = { present: true, bytes: fs.statSync(previous).size, source: "previous.exe", sha256: contract.hashes["previous.exe"] };
+  const observe = (point, expected = { present: false }) => {
+    const record = { point, ...inspectCache(cacheDir, contract.hashes) };
+    cache.push(record);
+    fs.appendFileSync(result("cache.jsonl"), `${JSON.stringify(record)}\n`);
+    assert.deepEqual(record, { point, ...expected }, `Unexpected setup cache at ${point}`);
+  };
+  observe("fresh");
+  const current = (dir, desktop = true) => {
+    registered(dir, contract.version, true, desktop);
+    verifyInstalledFiles(dir, inventory);
     assert.equal(sha(path.join(dir, product + ".exe")), contract.executable);
     assert.equal(sha(path.join(dir, "resources", "app.asar")), contract.asar);
     assert.equal(sha(path.join(dir, "resources", "node", "node.exe")), contract.hashes["node.exe"]);
-    const uninstaller = fs.readFileSync(path.join(dir, "Uninstall " + product + ".exe"));
+    const uninstaller = fs.readFileSync(path.join(dir, uninstallName));
     assert.ok(uninstaller.includes(fs.readFileSync(path.join(input, "fixture.png"))), "uninstaller lacks the tray icon");
   };
   pass();
   step("v" + contract.previousVersion + "-default-install-and-synthetic-draft-image-dpapi");
   install(previous);
   registered(standard, contract.previousVersion);
+  observe("previous-installed", legacy);
   await verifyData(standard, true);
   fs.mkdirSync(path.dirname(preferences), { recursive: true });
   const prefs = contract.previousVersion === "0.2.1"
@@ -188,20 +304,14 @@ async function main() {
   step("in-place-upgrade-exe-version-shortcuts-and-uninstall-icon");
   install(setup);
   current(standard);
+  observe("upgraded");
   pass();
   step("upgrade-in-place-preserves-data-and-preferences");
   await verifyData(standard);
   assert.deepEqual(read(preferences), prefs);
   pass();
   step("running-desktop-refuses-upgrade-and-exits-normally");
-  const app = spawn(path.join(standard, product + ".exe"), [], { cwd: standard, stdio: "ignore" });
-  await once(app, "spawn");
-  const appExit = once(app, "close");
-  const env = { TEST_PID: String(app.pid) };
-  ps("for($i=0;$i -lt 100;$i++){if((Get-Process -Id $env:TEST_PID).MainWindowHandle -ne 0){exit 0};Start-Sleep -Milliseconds 500};throw 'no window'", env);
-  install(setup, null, 2);
-  ps("if(!(Get-Process -Id $env:TEST_PID).CloseMainWindow()){throw 'close rejected'}", env);
-  assert.equal((await Promise.race([appExit, delay(30000, [], { ref: false })]))[0], 0);
+  await launchAndClose(standard, true);
   current(standard);
   const retained = read(preferences);
   assert.equal(retained.closeBehavior, "quit");
@@ -222,37 +332,144 @@ async function main() {
   fs.unlinkSync(other);
   current(standard);
   pass();
-  step("uninstall-then-reinstall-to-chinese-path-with-spaces");
-  await uninstall(standard);
+  step("candidate-uninstaller-keeps-legacy-cache-during-interrupted-reinstall");
+  // Here it is the candidate, not the published baseline, that receives --updated.
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.writeFileSync(neighbor, "keep", { flag: "wx" });
+  fs.writeFileSync(cacheFile, fs.readFileSync(previous), { flag: "wx" });
+  observe("before-candidate-interruption", legacy);
+  const reinstallExtracted = await interruptUpgrade(inventory);
+  observe("candidate-interrupted", legacy);
   assert.equal(sha(vault), encrypted);
   assert.deepEqual(read(preferences), retained);
+  install(setup);
+  current(standard);
+  observe("candidate-recovered");
+  await verifyData(standard);
+  assert.deepEqual(read(preferences), retained);
+  pass();
+  step("ordinary-uninstall-prunes-pinned-legacy-cache-and-keeps-neighbor");
+  // Independently exercise uninstall even though successful upgrade already removed the old setup.
+  fs.writeFileSync(cacheFile, fs.readFileSync(previous), { flag: "wx" });
+  observe("before-uninstall", legacy);
+  await uninstall(standard);
+  observe("uninstalled");
+  assert.equal(fs.readFileSync(neighbor, "utf8"), "keep");
+  assert.equal(sha(vault), encrypted);
+  assert.deepEqual(read(preferences), retained);
+  pass();
+  step("reinstall-to-chinese-path-with-spaces");
   install(setup, custom);
   current(custom);
+  observe("reinstalled");
   await verifyData(custom);
   pass();
   step("silent-reinstall-reuses-custom-directory-and-uninstall-retains-data");
   install(setup);
   current(custom);
+  observe("custom-upgraded");
   assert.ok(!fs.existsSync(standard));
   await verifyData(custom);
   await uninstall(custom);
+  observe("custom-uninstalled");
   assert.ok(fs.existsSync(path.join(data, "app.db")));
   assert.equal(sha(vault), encrypted);
   assert.deepEqual(read(preferences), retained);
   pass();
+  step("interrupt-after-old-removal-during-new-file-extraction");
+  install(previous);
+  registered(standard, contract.previousVersion);
+  observe("before-interruption", legacy);
+  const extracted = await interruptUpgrade(inventory);
+  observe("interrupted", legacy);
+  assert.equal(sha(vault), encrypted);
+  assert.deepEqual(read(preferences), retained);
+  pass();
+  step("manual-retry-verifies-inventory-shortcuts-launch-data-and-uninstall");
+  install(setup);
+  current(standard);
+  observe("recovered");
+  await verifyData(standard);
+  assert.deepEqual(read(preferences), retained);
+  await launchAndClose(standard);
+  current(standard);
+  const recovered = read(preferences);
+  for (const key of ["closeBehavior", "minimizeBehavior", "autoCheck", "skippedVersion"]) {
+    assert.equal(recovered[key], retained[key]);
+  }
+  await uninstall(standard);
+  observe("recovered-uninstalled");
+  assert.deepEqual(read(preferences), recovered);
+  assert.equal(sha(vault), encrypted);
+  assert.ok(fs.existsSync(path.join(data, "app.db")));
+  pass();
+  step("keep-existing-legacy-shortcut-and-retry-locked-menu-removal");
+  install(previous);
+  registered(standard, contract.previousVersion);
+  install(setup, null, 0, false);
+  current(standard);
+  observe("upgraded-without-new-link");
+  // A launcher exit code cannot prove that its temporary NSIS child actually succeeded.
+  ps([
+    "$link=Join-Path ([Environment]::GetFolderPath('Programs')) 'Wechat Notion Workbench.lnk';",
+    "$held=[IO.File]::Open($link,'Open','Read','Read');",
+    "try { Start-Process -FilePath $env:REMOVE_APP -ArgumentList '/S /currentuser' -WindowStyle Hidden -Wait }",
+    "finally { $held.Dispose() }",
+  ].join(" "), { REMOVE_APP: path.join(standard, uninstallName) });
+  current(standard);
+  await uninstall(standard);
+  observe("link-retry-uninstalled");
+  assert.equal(sha(vault), encrypted);
+  assert.deepEqual(read(preferences), recovered);
+  pass();
+  step("same-size-foreign-cache-survives-install-and-uninstall");
+  const altered = fs.readFileSync(previous);
+  altered[0] ^= 1;
+  const foreign = { ...legacy, source: "unknown", sha256: hash(altered) };
+  fs.writeFileSync(cacheFile, altered, { flag: "wx" });
+  observe("foreign-before", foreign);
+  install(setup);
+  current(standard);
+  observe("foreign-installed", foreign);
+  await verifyData(standard);
+  await uninstall(standard);
+  observe("foreign-uninstalled", foreign);
+  assert.equal(fs.readFileSync(neighbor, "utf8"), "keep");
+  assert.equal(sha(vault), encrypted);
+  assert.deepEqual(read(preferences), recovered);
+  pass();
+  step("desktop-opt-out-survives-same-version-reinstall");
+  install(setup, custom, 0, false);
+  current(custom, false);
+  install(setup);
+  current(custom, false);
+  await uninstall(custom);
+  observe("opt-out-uninstalled", foreign);
+  assert.equal(sha(vault), encrypted);
+  assert.deepEqual(read(preferences), recovered);
+  pass();
   fs.writeFileSync(result("lifecycle-result.json"), JSON.stringify({
+    reinstallInterruptedDuringExtractionOf: reinstallExtracted,
+    runId: contract.runId, cache, interruptedDuringExtractionOf: extracted, installedFiles: Object.keys(inventory).length,
     status: "passed", checks, previousVersion: contract.previousVersion, version: contract.version,
     installerSha256: contract.hashes["candidate.exe"], executableSha256: contract.executable, preferenceSchema: prefs.schema,
     mode: "offline Windows Sandbox, silent NSIS, native launch, synthetic current-user data",
   }, null, 2), { flag: "wx" });
 }
 
-try {
-  await main();
-  fs.writeFileSync(result("exit.txt"), "0", { flag: "wx" });
-} catch (error) {
-  const line = error.stack?.match(/lifecycle\.mjs:\d+/)?.[0] ?? "unknown";
-  fs.appendFileSync(result("runner.log"), "FAIL " + phase + " " + line + " " + (error.code ?? error.name) + "\r\n");
-  fs.writeFileSync(result("exit.txt"), "1", { flag: "wx" });
-  process.exitCode = 1;
+if (import.meta.main) {
+  if (process.platform !== "win32" || os.userInfo().username !== "WDAGUtilityAccount" ||
+      import.meta.dirname !== input || process.execPath !== path.join(input, "node.exe") ||
+      process.env.USERPROFILE !== guestProfile || fs.readdirSync(output).length) {
+    throw new Error("Fresh offline Windows Sandbox required; no installation attempted.");
+  }
+  try {
+    await main();
+    fs.writeFileSync(result("exit.txt"), "0", { flag: "wx" });
+  } catch (error) {
+    const line = error.stack?.match(/lifecycle\.mjs:\d+/)?.[0] ?? "unknown";
+    fs.appendFileSync(result("runner.log"), "FAIL " + phase + " " + line + " " + (error.code ?? error.name) + "\r\n");
+    fs.writeFileSync(result("exit.txt"), "1", { flag: "wx" });
+    process.exitCode = 1;
+  }
 }

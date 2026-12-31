@@ -8,8 +8,9 @@ if (process.isMainFrame) {
     getState: () => invoke("state"),
     check: () => invoke("check"),
     install: (version) => invoke("install", version),
-    later: () => invoke("later"),
+    later: (version) => invoke("later", version),
     skip: (version) => invoke("skip", version),
+    restore: (version) => invoke("restore", version),
     openRelease: (version) => invoke("release", version),
     openHistory: () => invoke("history"),
     setAutoCheck: (enabled) => invoke("auto", enabled),
@@ -18,6 +19,7 @@ if (process.isMainFrame) {
     setLogin: (enabled) => invoke("login", enabled),
     openData: () => invoke("open-data"),
     openUninstall: () => invoke("uninstall"),
+    openPrograms: () => invoke("programs"),
     subscribe(callback) {
       const name = "workbench:desktop-state";
       const listener = (_event, state) => callback(state);
